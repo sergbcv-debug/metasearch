@@ -2,7 +2,7 @@
 
 Один запрос → параллельно несколько источников → дедупликация по URL → единый ранжированный список за 1–4 секунды. Только стандартная библиотека Python 3.10+, без зависимостей.
 
-- **Источники:** `web` (Tavily + DuckDuckGo HTML + Bing RSS), `github` (GitHub Search API), `hf` (Hugging Face API моделей), `hn` (Hacker News Algolia).
+- **Источники:** `web` (Tavily + DuckDuckGo HTML + Bing RSS), `searx` (свой SearXNG JSON API, если задан URL), `github` (GitHub Search API), `hf` (Hugging Face API моделей), `hn` (Hacker News Algolia).
 - **Темы:** `ai` (по умолчанию: ИИ-инструменты, модели, сервисы), `hw` (локальные модели под слабое железо: 6 ГБ GPU/CPU), `sites` (сайты, SEO/GEO/AEO, 152-ФЗ), `agents` (агенты, OpenCode, скиллы, MCP), `any` (без фильтра).
 - **Для русских запросов** GitHub/HF/HN ищутся по вытащенным английским ключевым словам.
 - **Слияние:** canonical URL (без www, utm, якоря), RRF score `Σ 1/(60+rank)`, у дубля источники склеиваются (`tavily+github`).
@@ -22,6 +22,7 @@ python --version   # 3.10+
 |---|---|---|
 | `TAVILY_API_KEY` | `~/.config/metasearch/tavily-key.txt` | Tavily (лучшее качество веб-выдачи, 1 кредит/запрос; бесплатный план — 1000/мес; из РФ нужен VPN-прокси `127.0.0.1:7890`) |
 | `GITHUB_TOKEN` | `~/.config/metasearch/github-token.txt` | GitHub Search API: 30 запросов/мин и 5000/ч вместо 10/мин и 60/ч |
+| `SEARXNG_URL` (или `METASEARCH_SEARX_URL`) | `~/.config/metasearch/searx-url.txt` | свой self-hosted SearXNG с включённым JSON (`search.formats: [html, json]`), например `http://127.0.0.1:8888`; при заданном URL входит в источники по умолчанию |
 | `METASEARCH_CONFIG_DIR` | — | альтернативная папка с файлами ключей |
 
 Без ключей работают: Bing RSS, DuckDuckGo HTML (капризен, см. ограничения), GitHub анонимно, Hugging Face, Hacker News.
@@ -53,7 +54,7 @@ python metasearch.py "whisper" --source github,hf --limit 10
 
 | Опция | По умолчанию | Описание |
 |---|---|---|
-| `--source/-s` | `web,github,hf,hn` | группы `web`, `github`, `hf`, `hn` или движки `tavily`, `ddg`, `bing` |
+| `--source/-s` | `web[,searx],github,hf,hn` | группы `web`, `searx`, `github`, `hf`, `hn` или движки `tavily`, `ddg`, `bing`, `searx`; `searx` включается по умолчанию, если задан его URL |
 | `--topic/-t` | `ai` | `ai`, `hw`, `sites`, `agents`, `any` |
 | `--limit/-l` | 15 | максимум результатов |
 | `--days` | 0 | отбросить датированные результаты старше N дней (результаты без даты остаются) |
@@ -73,16 +74,39 @@ python metasearch.py "whisper" --source github,hf --limit 10
 
 ## MCP-сервер
 
-`metasearch_mcp.py` — локальный stdio MCP-сервер (newline-delimited JSON-RPC 2.0, только stdlib) с одним инструментом `metasearch`:
+`metasearch_mcp.py` — локальный stdio MCP-сервер (newline-delimited JSON-RPC 2.0, только stdlib) с инструментами `metasearch` (поиск) и `rate_link` (оценка ссылки в журнал полезности):
 
 | Аргумент | Тип | Описание |
 |---|---|---|
 | `query` | string, обязателен | поисковый запрос |
 | `topic` | `ai` / `hw` / `sites` / `agents` / `any` | тема, по умолчанию `ai` |
-| `sources` | string | например `web,github,hf,hn` |
+| `sources` | string | например `web,searx,github,hf,hn` |
 | `limit` | 1..30 | по умолчанию 10 |
 | `days` | integer ≥ 0 | фильтр по дате |
 | `format` | `md` / `json` | по умолчанию `md` |
+
+`rate_link`: `url` (обязателен), `verdict` — `useful` / `partial` / `junk` (обязателен), `query`, `note` — пишет запись в тот же журнал полезности (`via=mcp`).
+
+## Журнал полезности ссылок
+
+Append-only JSONL: `~/.config/metasearch/usage.jsonl` (или `$METASEARCH_USAGE_LOG`) — локальные метки «полезно / частично / мусор» для будущей настройки весов источников и доменов (сейчас только собираются).
+
+```bash
+# оценить ссылку из выдачи (текст запроса — необязателен, попадёт в метку)
+python metasearch.py "MCP stdio JSON-RPC initialize" \
+  --mark https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle \
+  --verdict useful --note "офсайт спецификации"
+python metasearch.py --mark https://spam.example/x --verdict junk --note "мусор"
+python metasearch.py --stats          # сводка по доменам/источникам/вердиктам
+```
+
+Экспорт слабых меток из старых данных (`feedback_from_history.py`): читает `candidates.jsonl` (кандидаты после отбора → `partial`, запрос и источник сохраняются), опционально `feed-digest.md` (IG/YT-вердикты → `junk/partial/useful`) и исключает URL, уже отмеченные вручную; пишет отдельный `usage-history.jsonl` (`via=history`, `strength=weak`):
+
+```bash
+python feedback_from_history.py --candidates worker/candidates.jsonl \
+  --feed-digest docs/references/feed-digest.md --sample 20
+# -> ~/.config/metasearch/usage-history.jsonl; --dry-run — только сводка
+```
 
 Подключение в OpenCode (`~/.config/opencode/opencode.json`):
 
