@@ -30,7 +30,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -122,6 +122,26 @@ TOPICS = {
             "reddit.com", "docs.anthropic.com", "modelcontextprotocol.io",
         ),
     },
+    "search": {
+        "title": "Поиск: поисковые системы и движки, выдача, ранжирование, реранк, RAG",
+        "keywords": (
+            r"\b(searxng|searx|metasearch|meta[- ]search|search engine\w*|web search|search api|serp|"
+            r"google search|yandex search|brave search|duckduckgo|bing search|kagi|startpage|"
+            r"elasticsearch|opensearch|meilisearch|typesense|tantivy|lucene|solr|algolia|manticore|sphinx|"
+            r"full[- ]?text search|vector search|semantic search|hybrid search|neural search|"
+            r"retriev\w*|rerank\w*|cross[- ]?encoder|bi[- ]?encoder|bm25|tf[- ]?idf|"
+            r"ranking|ranker|embedding\w*|rag|knowledge base|crawler\w*|scrap\w*|scraper\w*|"
+            r"inverted index|indexing|query expansion|reciprocal rank fusion|rrf|ndcg|mrr|trec|miracl|beir)\b"
+            r"|поисков\w+|поиск\w*|ранжирован\w+|реранк\w*|переранжир\w*|"
+            r"индекс\w*|краулер\w*|парсер\w* выдачи|выдач\w+|векторн\w+ поиск|семантическ\w+ поиск|"
+            r"полнотекстов\w+ поиск|нейропоиск|эмбеддинг\w*|поисков\w+ запрос\w*"
+        ),
+        "domains": (
+            "github.com", "huggingface.co", "habr.com", "news.ycombinator.com", "arxiv.org",
+            "searchengineland.com", "searchenginejournal.com", "serpapi.com", "searxng.github.io",
+            "elastic.co", "meilisearch.com", "typesense.org", "vespa.ai", "qdrant.tech",
+        ),
+    },
 }
 TOPIC_ANY = {"title": "без тематического фильтра", "keywords": None, "domains": ()}
 
@@ -138,6 +158,8 @@ PREFERRED_KW = {
     "mistral", "deepseek", "skills", "skill", "opencode", "plugin", "plugins",
     "core", "vitals", "cwv", "lcp", "inp", "cls", "seo", "geo", "aeo", "vram",
     "ggml", "llamacpp", "ollama", "prompt", "prompts", "json", "api", "cli",
+    "searxng", "searx", "rerank", "reranker", "bm25", "retrieval", "search",
+    "elasticsearch", "meilisearch", "typesense", "crawler", "scraper",
 }
 
 
@@ -689,6 +711,7 @@ def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[
 
 
 def parse_sources(value: str | None) -> list[str]:
+    """Разобрать --source в список движков (группы web/searx/github/hf/hn)."""
     names = [x.strip().lower() for x in re.split(r"[, ]+", value or "") if x.strip()]
     if not names:
         names = ["web", "searx", "github", "hf", "hn"] if searx_url() else ["web", "github", "hf", "hn"]
@@ -704,6 +727,77 @@ def parse_sources(value: str | None) -> list[str]:
         else:
             raise ValueError(n)
     return engines
+
+
+# ---------------- rerank (HTTP-сервис на сервере) ----------------
+
+RERANK_DEPTH_DEFAULT = 20
+RERANK_TIMEOUT_DEFAULT = 4.0
+
+
+def rerank_url() -> str:
+    """URL сервиса реранка: env METASEARCH_RERANK_URL/RERANK_URL или файл rerank-url.txt."""
+    for name in ("METASEARCH_RERANK_URL", "RERANK_URL"):
+        v = (os.environ.get(name) or "").strip()
+        if v:
+            return v.rstrip("/")
+    for d in CONFIG_DIRS:
+        p = os.path.join(d, "rerank-url.txt")
+        try:
+            if os.path.isfile(p):
+                v = io.open(p, encoding="utf-8").read().strip()
+                if v:
+                    return v.rstrip("/")
+        except Exception:
+            pass
+    return ""
+
+
+def rerank_results(query: str, results: list[dict], depth: int = RERANK_DEPTH_DEFAULT,
+                   timeout: float = RERANK_TIMEOUT_DEFAULT, url: str | None = None) -> dict:
+    """Переставить top-depth результатов по оценке cross-encoder (POST /rerank).
+
+    При любой ошибке, таймауте или плохом ответе порядок не меняется — откат на RRF.
+    Возвращает info-словарь для отчёта (ok/error/depth/ms).
+    """
+    url = (rerank_url() if url is None else url).strip()
+    if not url:
+        return {"ok": False, "error": "URL реранка не задан"}
+    pool = results[:max(1, min(int(depth), len(results)))]
+    if len(pool) < 2:
+        return {"ok": False, "error": "меньше двух кандидатов", "depth": len(pool)}
+    docs = [{"title": r.get("title") or "", "snippet": r.get("snippet") or ""} for r in pool]
+    body = json.dumps({"query": query, "docs": docs}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url.rstrip("/") + "/rerank", data=body,
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    try:
+        with NO_PROXY_OPENER.open(req, timeout=max(0.2, float(timeout))) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)
+        low = msg.lower()
+        if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in low:
+            msg = "таймаут"
+        elif "refused" in low or "10061" in msg or "не установлено" in low or "not connected" in low:
+            msg = "сервер недоступен"
+        return {"ok": False, "error": msg[:160], "url": url, "depth": len(pool)}
+    scores = data.get("scores") if isinstance(data, dict) else None
+    if not isinstance(scores, list) or len(scores) != len(pool):
+        return {"ok": False, "error": "плохой ответ сервера", "url": url, "depth": len(pool)}
+    try:
+        vals = [float(x) for x in scores]
+    except Exception:
+        return {"ok": False, "error": "нечисловые оценки", "url": url, "depth": len(pool)}
+    order = sorted(range(len(pool)), key=lambda i: (-vals[i], i))
+    reordered = []
+    for idx in order:
+        item = pool[idx]
+        item["rerank_score"] = round(vals[idx], 4)
+        reordered.append(item)
+    results[:len(pool)] = reordered
+    return {"ok": True, "model": data.get("model"), "depth": len(pool),
+            "ms": int((time.time() - t0) * 1000), "server_ms": data.get("ms"), "url": url}
 
 
 FEEDBACK_VERDICTS = ("useful", "partial", "junk")
@@ -806,7 +900,9 @@ def print_feedback_stats(entries: list[dict] | None = None, path: str | None = N
 
 
 def search(query: str, sources: str | None = None, limit: int = 15,
-           days: int = 0, timeout: float = 12.0, topic: str = "ai") -> dict:
+           days: int = 0, timeout: float = 12.0, topic: str = "ai",
+           rerank: bool | None = None, rerank_depth: int = RERANK_DEPTH_DEFAULT,
+           rerank_timeout: float = RERANK_TIMEOUT_DEFAULT) -> dict:
     t0 = time.time()
     engines = parse_sources(sources)
     if topic not in TOPICS and topic not in ("any", "raw"):
@@ -856,6 +952,15 @@ def search(query: str, sources: str | None = None, limit: int = 15,
             kept.append(r)
         results = kept
     results, dropped = apply_topic(results, topic, query)
+    rurl = rerank_url()
+    use_rerank = bool(rurl) if rerank is None else bool(rerank)
+    if use_rerank:
+        rerank_info = rerank_results(query, results, depth=rerank_depth,
+                                     timeout=rerank_timeout, url=rurl)
+    elif rurl:
+        rerank_info = {"ok": False, "error": "выключен (--no-rerank)"}
+    else:
+        rerank_info = None
     results = results[:limit]
     for i, r in enumerate(results, 1):
         r["rank"] = i
@@ -866,6 +971,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
         "elapsed_sec": round(time.time() - t0, 2),
         "engines": info,
         "filtered_out": dropped,
+        "rerank": rerank_info,
         "count": len(results),
         "results": results,
     }
@@ -882,6 +988,13 @@ def print_table(report: dict) -> None:
             parts.append(f"{e}: {st['n']}")
     print(f"Источники: {', '.join(parts)} · {report['elapsed_sec']} с · "
           f"найдено {report['count']} (отсеяно темой: {report['filtered_out']})")
+    rr = report.get("rerank")
+    if rr:
+        if rr.get("ok"):
+            print(f"Реранк: top-{rr['depth']} за {rr['ms']} мс "
+                  f"(модель {os.path.basename(str(rr.get('model') or '?'))}, сервер {rr.get('server_ms')} мс)")
+        elif rr.get("error"):
+            print(f"Реранк: {rr['error']} — порядок RRF")
     print()
     if not report["results"]:
         print("Ничего не найдено.")
@@ -907,12 +1020,20 @@ def main(argv: list[str] | None = None) -> int:
                    help="источники: web, searx, github, hf, hn (или движки: tavily, ddg, bing, searx); "
                         "по умолчанию web[,searx],github,hf,hn")
     p.add_argument("-t", "--topic", default="ai",
-                   help="наша тема: ai (по умолчанию), hw, sites, agents, any")
+                   help="наша тема: ai (по умолчанию), hw, sites, agents, search, any")
     p.add_argument("-l", "--limit", type=int, default=15, help="максимум результатов (по умолчанию 15)")
     p.add_argument("--days", type=int, default=0,
                    help="отбросить датированные результаты старше N дней (без даты остаются)")
     p.add_argument("--timeout", type=float, default=12.0,
                    help="таймаут на источники, секунд (по умолчанию 12)")
+    p.add_argument("--rerank", dest="rerank", action="store_true", default=None,
+                   help="переранжировать top-N результатов cross-encoder'ом (по умолчанию включён, если задан URL)")
+    p.add_argument("--no-rerank", dest="rerank", action="store_false",
+                   help="отключить реранк (порядок RRF)")
+    p.add_argument("--rerank-depth", type=int, default=RERANK_DEPTH_DEFAULT,
+                   help="глубина реранка, результатов (по умолчанию 20)")
+    p.add_argument("--rerank-timeout", type=float, default=RERANK_TIMEOUT_DEFAULT,
+                   help="таймаут сервиса реранка, секунд (по умолчанию 4)")
     p.add_argument("--json", action="store_true", help="вывести JSON")
     p.add_argument("--mark", metavar="URL",
                    help="записать ссылку в журнал полезности (--verdict); поиск не запускается")
@@ -948,7 +1069,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = search(query, sources=args.source, limit=max(1, args.limit),
                         days=max(0, args.days), timeout=max(1.0, args.timeout),
-                        topic=args.topic)
+                        topic=args.topic, rerank=args.rerank,
+                        rerank_depth=max(2, args.rerank_depth),
+                        rerank_timeout=max(0.2, args.rerank_timeout))
     except ValueError as exc:
         msg = str(exc)
         if msg.startswith("topic:"):

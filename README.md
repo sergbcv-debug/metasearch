@@ -1,11 +1,12 @@
 # metasearch — метапоиск по интернету под узкую тему
 
-Один запрос → параллельно несколько источников → дедупликация по URL → единый ранжированный список за 1–4 секунды. Только стандартная библиотека Python 3.10+, без зависимостей.
+Один запрос → параллельно несколько источников → дедупликация по URL → единый ранжированный список за 1–4 секунды (с реранком +0,5–2 с). Только стандартная библиотека Python 3.10+, без зависимостей.
 
 - **Источники:** `web` (Tavily + DuckDuckGo HTML + Bing RSS), `searx` (свой SearXNG JSON API, если задан URL), `github` (GitHub Search API), `hf` (Hugging Face API моделей), `hn` (Hacker News Algolia).
-- **Темы:** `ai` (по умолчанию: ИИ-инструменты, модели, сервисы), `hw` (локальные модели под слабое железо: 6 ГБ GPU/CPU), `sites` (сайты, SEO/GEO/AEO, 152-ФЗ), `agents` (агенты, OpenCode, скиллы, MCP), `any` (без фильтра).
+- **Темы:** `ai` (по умолчанию: ИИ-инструменты, модели, сервисы), `hw` (локальные модели под слабое железо: 6 ГБ GPU/CPU), `sites` (сайты, SEO/GEO/AEO, 152-ФЗ), `agents` (агенты, OpenCode, скиллы, MCP), `search` (всё про поиск: поисковые системы и движки, выдача, ранжирование, реранк, эмбеддинги, RAG, краулеры), `any` (без фильтра).
 - **Для русских запросов** GitHub/HF/HN ищутся по вытащенным английским ключевым словам.
 - **Слияние:** canonical URL (без www, utm, якоря), RRF score `Σ 1/(60+rank)`, у дубля источники склеиваются (`tavily+github`).
+- **Реранк:** опционально top-20 результатов переранжируются cross-encoder'ом через HTTP (`POST /rerank`), при недоступности — порядок RRF.
 - **MCP-сервер** `metasearch_mcp.py` для OpenCode, Claude Desktop и других MCP-клиентов.
 
 ## Установка
@@ -23,6 +24,7 @@ python --version   # 3.10+
 | `TAVILY_API_KEY` | `~/.config/metasearch/tavily-key.txt` | Tavily (лучшее качество веб-выдачи, 1 кредит/запрос; бесплатный план — 1000/мес; из РФ нужен VPN-прокси `127.0.0.1:7890`) |
 | `GITHUB_TOKEN` | `~/.config/metasearch/github-token.txt` | GitHub Search API: 30 запросов/мин и 5000/ч вместо 10/мин и 60/ч |
 | `SEARXNG_URL` (или `METASEARCH_SEARX_URL`) | `~/.config/metasearch/searx-url.txt` | свой self-hosted SearXNG с включённым JSON (`search.formats: [html, json]`), например `http://127.0.0.1:8888`; при заданном URL входит в источники по умолчанию |
+| `METASEARCH_RERANK_URL` (или `RERANK_URL`) | `~/.config/metasearch/rerank-url.txt` | URL HTTP-сервиса реранка (например `http://127.0.0.1:8788`); при заданном URL реранк top-20 включён по умолчанию (`--no-rerank` выключает) |
 | `METASEARCH_CONFIG_DIR` | — | альтернативная папка с файлами ключей |
 
 Без ключей работают: Bing RSS, DuckDuckGo HTML (капризен, см. ограничения), GitHub анонимно, Hugging Face, Hacker News.
@@ -55,11 +57,14 @@ python metasearch.py "whisper" --source github,hf --limit 10
 | Опция | По умолчанию | Описание |
 |---|---|---|
 | `--source/-s` | `web[,searx],github,hf,hn` | группы `web`, `searx`, `github`, `hf`, `hn` или движки `tavily`, `ddg`, `bing`, `searx`; `searx` включается по умолчанию, если задан его URL |
-| `--topic/-t` | `ai` | `ai`, `hw`, `sites`, `agents`, `any` |
+| `--topic/-t` | `ai` | `ai`, `hw`, `sites`, `agents`, `search`, `any` |
 | `--limit/-l` | 15 | максимум результатов |
 | `--days` | 0 | отбросить датированные результаты старше N дней (результаты без даты остаются) |
 | `--timeout` | 12 | таймаут на источники, секунд (источники опрашиваются параллельно) |
-| `--json` | — | полный отчёт JSON: `query`, `elapsed_sec`, `engines`, `filtered_out`, `results[]` |
+| `--rerank` / `--no-rerank` | авто | переранжировать top-N cross-encoder'ом; по умолчанию включено, если задан URL сервиса реранка |
+| `--rerank-depth` | 20 | сколько верхних результатов переранжировать |
+| `--rerank-timeout` | 4 | таймаут сервиса реранка, секунд |
+| `--json` | — | полный отчёт JSON: `query`, `elapsed_sec`, `engines`, `filtered_out`, `rerank`, `results[]` |
 
 Код возврата: 0 — есть результаты, 1 — пусто, 2 — ошибка аргументов.
 
@@ -71,6 +76,15 @@ python metasearch.py "whisper" --source github,hf --limit 10
 4. RRF-ранжирование: `score = Σ 1/(60 + позиция)` по всем источникам; дубль получает плюс за каждый источник.
 5. Тематический фильтр (`--topic`): в заголовке/сниппете должен быть ключевой термин темы (или результат пришёл из `github`/`hf`/`hn`, где поиск идёт по словам запроса); предпочтительным доменам — бонус к score. Отсеянные считаются в `filtered_out`. Дополнительно веб-результаты без единого термина запроса в заголовке/сниппете отбрасываются (`query_terms`, грубый стемминг для русского) — это отсекает мусор вроде форумов-заглушек с общим словом темы.
 6. Для неанглийских запросов GitHub/HF/HN получают запрос из английских ключевых слов (`query_keywords`: известные термины вроде `gguf`, `whisper`, `ocr`, `mcp`, `rag` в приоритете).
+7. Реранк (если задан URL и не передан `--no-rerank`): top-20 результатов после тематического фильтра уходят одним `POST /rerank` на сервис; порядок top-20 сортируется по оценкам, у результатов появляется `rerank_score`. Любая ошибка или таймаут — остаётся порядок RRF, причина пишется в `rerank.error`. Сервис — любой HTTP-сервер с двумя ручками:
+
+```
+GET  /health  -> {"ok": true, ...}
+POST /rerank  {"query": "...", "docs": [{"title": "...", "snippet": "..."}, ...]}
+              -> {"ok": true, "scores": [0.12, ...], "model": "...", "ms": 123}
+```
+
+Опорная модель для такого сервиса — мультиязычный cross-encoder `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` (118M, Apache-2.0, torch CPU): на MIRACL ru (100 запросов) nDCG@10 0,2092 → 0,2876 при реранке top-20 и 0,3076 при top-30; на CPU i5-3470 реранк top-20 занимает ~2,7 с на длинных пассажах и ~1 с на коротких сниппетах.
 
 ## MCP-сервер
 
@@ -79,11 +93,12 @@ python metasearch.py "whisper" --source github,hf --limit 10
 | Аргумент | Тип | Описание |
 |---|---|---|
 | `query` | string, обязателен | поисковый запрос |
-| `topic` | `ai` / `hw` / `sites` / `agents` / `any` | тема, по умолчанию `ai` |
+| `topic` | `ai` / `hw` / `sites` / `agents` / `search` / `any` | тема, по умолчанию `ai` |
 | `sources` | string | например `web,searx,github,hf,hn` |
 | `limit` | 1..30 | по умолчанию 10 |
 | `days` | integer ≥ 0 | фильтр по дате |
 | `format` | `md` / `json` | по умолчанию `md` |
+| `rerank` | boolean | переранжировать top-N (по умолчанию — включено, если сервис задан; `false` — порядок RRF) |
 
 `rate_link`: `url` (обязателен), `verdict` — `useful` / `partial` / `junk` (обязателен), `query`, `note` — пишет запись в тот же журнал полезности (`via=mcp`).
 
@@ -146,7 +161,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 python tests/test_offline.py
 ```
 
-Офлайн-тесты хелперов: `canonical_url`, `parse_sources`, `query_keywords`, `merge_results` (RRF и дедуп), `apply_topic`.
+Офлайн-тесты хелперов: `canonical_url`, `parse_sources`, `query_keywords`, `merge_results` (RRF и дедуп), `apply_topic` (включая тему `search`), реранк (`rerank_results`: перестановка по оценкам, откат при недоступном сервисе, URL из env).
 
 ## Ограничения и честные предупреждения
 

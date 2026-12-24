@@ -38,11 +38,14 @@ TOOLS = [
             "Наш метапоиск по интернету под узкую тему: параллельно опрашивает веб "
             "(Tavily через прокси 7890, DuckDuckGo, Bing), SearXNG (если задан URL), GitHub, "
             "Hugging Face и Hacker News, "
-            "убирает дубли по URL и ранжирует (RRF). Возвращает список: ранг, источники, дата, "
+            "убирает дубли по URL и ранжирует (RRF), затем top-N результатов переранжирует "
+            "cross-encoder'ом на сервере (mMiniLMv2; если сервис задан). Возвращает список: ранг, "
+            "источники, дата, "
             "заголовок, ссылка, сниппет. Темы: ai (по умолчанию) — ИИ-инструменты, модели, "
             "сервисы; hw — локальные модели под 6 ГБ GPU/CPU; sites — сайты, SEO/GEO/AEO, "
-            "152-ФЗ, маркировка рекламы; agents — агенты, OpenCode, скиллы, MCP; any — без "
-            "тематического фильтра. Запрос лучше формулировать конкретно; русский запрос "
+            "152-ФЗ, маркировка рекламы; agents — агенты, OpenCode, скиллы, MCP; "
+            "search — поиск: поисковые системы и движки, выдача, ранжирование, реранк, RAG; "
+            "any — без тематического фильтра. Запрос лучше формулировать конкретно; русский запрос "
             "для GitHub/HF/HN автоматически ищется по английским ключевым словам."
         ),
         "inputSchema": {
@@ -57,7 +60,7 @@ TOOLS = [
                     "type": "string",
                     "enum": list(metasearch.TOPICS.keys()) + ["any"],
                     "default": "ai",
-                    "description": "Тематический профиль: ai (по умолчанию), hw, sites, agents, any",
+                    "description": "Тематический профиль: ai (по умолчанию), hw, sites, agents, search, any",
                 },
                 "sources": {
                     "type": "string",
@@ -82,6 +85,10 @@ TOOLS = [
                     "enum": ["md", "json"],
                     "default": "md",
                     "description": "md — компактный читаемый текст, json — полный отчёт",
+                },
+                "rerank": {
+                    "type": "boolean",
+                    "description": "Переранжировать top-N результатов cross-encoder'ом на сервере (по умолчанию включено, если сервис задан; false — порядок RRF)",
                 },
             },
             "required": ["query"],
@@ -143,6 +150,12 @@ def format_md(report: dict) -> str:
         f"Источники: {', '.join(parts)} · {report.get('elapsed_sec')} с · найдено "
         f"{report.get('count', 0)} (отсеяно темой: {report.get('filtered_out', 0)})"
     )
+    rr = report.get("rerank")
+    if rr:
+        if rr.get("ok"):
+            lines.append(f"Реранк: top-{rr.get('depth')} за {rr.get('ms')} мс (модель {rr.get('model')})")
+        elif rr.get("error"):
+            lines.append(f"Реранк: {rr['error']} — порядок RRF")
     lines.append("")
     results = report.get("results") or []
     if not results:
@@ -180,9 +193,12 @@ def call_metasearch(args: dict) -> dict:
     fmt = str(args.get("format") or "md").strip().lower()
     if fmt not in ("md", "json"):
         return text_result("format must be md or json", True)
+    rerank = args.get("rerank")
+    if rerank is not None and not isinstance(rerank, bool):
+        return text_result("rerank must be boolean", True)
     try:
         report = metasearch.search(q, sources=sources, limit=limit, days=days,
-                                   timeout=12.0, topic=topic)
+                                   timeout=12.0, topic=topic, rerank=rerank)
     except ValueError as exc:
         return text_result(f"Invalid arguments: {exc}", True)
     except Exception as exc:  # noqa: BLE001

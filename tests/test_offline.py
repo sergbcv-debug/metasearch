@@ -98,6 +98,73 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(dropped, 1)
         self.assertTrue(kept[0]["query_hit"])
 
+    def test_search_topic_profile(self):
+        items = [
+            ms.make_item("bing", 1, "Открытый метапоиск SearXNG для веба",
+                         "https://example.org/searxng", "поисковый движок метапоиск по поисковым системам"),
+            ms.make_item("bing", 2, "Рецепт кофе",
+                         "https://example.org/coffee", "как варить кофе дома"),
+        ]
+        kept, dropped = ms.apply_topic(ms.merge_results(items), "search", "открытый метапоиск SearXNG")
+        self.assertEqual([x["title"] for x in kept], ["Открытый метапоиск SearXNG для веба"])
+        self.assertEqual(dropped, 1)
+        self.assertIn("search", ms.TOPICS)
+
+    def test_rerank_reorders_and_sets_score(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                body = json.dumps({"ok": True, "scores": [0.1, 0.9, 0.5],
+                                   "model": "test-model", "ms": 12}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = "http://127.0.0.1:%d" % srv.server_address[1]
+            res = [{"title": "A", "snippet": "a"}, {"title": "B", "snippet": "b"},
+                   {"title": "C", "snippet": "c"}, {"title": "D", "snippet": "d"}]
+            info = ms.rerank_results("q", res, depth=3, timeout=2.0, url=url)
+            self.assertTrue(info["ok"], info)
+            self.assertEqual(info["depth"], 3)
+            self.assertEqual([x["title"] for x in res], ["B", "C", "A", "D"])
+            self.assertEqual(res[0]["rerank_score"], 0.9)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_rerank_fallback_on_unreachable(self):
+        res = [{"title": "A", "snippet": "a"}, {"title": "B", "snippet": "b"}]
+        info = ms.rerank_results("q", res, depth=2, timeout=0.5, url="http://127.0.0.1:9")
+        self.assertFalse(info["ok"])
+        self.assertTrue(info.get("error"))
+        self.assertEqual([x["title"] for x in res], ["A", "B"])
+        self.assertNotIn("rerank_score", res[0])
+
+    def test_rerank_url_from_env(self):
+        import os
+        old = os.environ.get("METASEARCH_RERANK_URL")
+        os.environ["METASEARCH_RERANK_URL"] = "http://127.0.0.1:9876/"
+        try:
+            self.assertEqual(ms.rerank_url(), "http://127.0.0.1:9876")
+        finally:
+            if old is None:
+                os.environ.pop("METASEARCH_RERANK_URL", None)
+            else:
+                os.environ["METASEARCH_RERANK_URL"] = old
+
 
 if __name__ == "__main__":
     unittest.main()
