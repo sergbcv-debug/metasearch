@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""metasearch — MVP единого метапоиска по интернету.
+
+Один запрос -> параллельно несколько источников (web: Tavily/DDG/Bing,
+GitHub, Hacker News) -> нормализация URL, дедупликация, RRF-ранжирование ->
+единый список: заголовок, ссылка, источник, дата, сниппет.
+
+Запуск:
+  python metasearch.py "запрос"
+  python metasearch.py "запрос" --source web,github,hn --limit 10 --days 30
+  python metasearch.py "запрос" --json
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import html
+import io
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+
+VERSION = "0.1.0"
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), r".config\opencode")
+CONFIG_DIRS = [d for d in [
+    os.environ.get("METASEARCH_CONFIG_DIR"),
+    os.path.join(os.path.expanduser("~"), ".config", "metasearch"),
+    CONFIG_DIR,
+] if d]
+PROXY_HOST, PROXY_PORT = "127.0.0.1", 7890
+MAX_BYTES = 500000
+
+# Прямое подключение без системного прокси (GitHub API, локальные бесплатные шлюзы).
+NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+ENGINES = ("tavily", "ddg", "bing", "github", "hf", "hn")
+SOURCE_GROUPS = {
+    "web": ("tavily", "ddg", "bing"),
+    "github": ("github",),
+    "hf": ("hf",),
+    "hn": ("hn",),
+}
+ENGINE_ORDER = {e: i for i, e in enumerate(ENGINES)}
+DEFAULT_SOURCES = "web,github,hf,hn"
+
+# Узкие профили под наши задачи (по умолчанию — ai: ИИ-инструменты, модели, сервисы).
+TOPICS = {
+    "ai": {
+        "title": "ИИ-инструменты, модели и сервисы для работы",
+        "keywords": (
+            r"\b(ai|a\.i\.|llm|slm|ml|agent|agents|mcp|rag|ocr|tts|stt|asr|whisper|gpt|"
+            r"qwen|llama|mistral|deepseek|gemini|claude|huggingface|gguf|quant(?:iz)?|"
+            r"lora|fine[- ]?tun|embedding|prompt|skills?|plugin|diffusion|transcri\w*|"
+            r"text[- ]to[- ]speech|voice|speech|reasoning|open[- ]?source)\b"
+            r"|модел|нейросет|\bии\b|искусственн|агент|скилл|инструмент|"
+            r"промпт|эмбеддинг|озвучк|расшифровк|генераци|открыт\w+ исходн"
+        ),
+        "domains": (
+            "github.com", "huggingface.co", "news.ycombinator.com", "habr.com",
+            "vc.ru", "producthunt.com", "reddit.com", "arxiv.org", "ollama.com",
+            "openrouter.ai", "docs.ollama.com", "lmstudio.ai", "opencode.ai",
+        ),
+    },
+    "hw": {
+        "title": "Локальные модели под наше железо (6 ГБ GPU / CPU, Windows, Ubuntu)",
+        "keywords": (
+            r"\b(vram|gpu|cuda|gguf|ggml|quant(?:iz)?|q[2-8]_[k0-9m]+|iq[1-4]|"
+            r"6 ?gb|6gb|4 ?gb|8 ?gb|cpu|llama\.?cpp|ollama|lm ?studio|vllm|"
+            r"local|offline|inference|context|kv[- ]?cache|rocm|metal)\b"
+            r"|локальн|видеокарт|желез|оперативн|без видеокарт|на cpu|памят"
+        ),
+        "domains": (
+            "github.com", "huggingface.co", "news.ycombinator.com", "habr.com",
+            "reddit.com", "ollama.com", "llama.cpp",
+        ),
+    },
+    "sites": {
+        "title": "Сайты: вёрстка, SEO/GEO/AEO, право (152-ФЗ, реклама)",
+        "keywords": (
+            r"\b(seo|geo|aeo|core web vitals|cwv|lcp|cls|inp|pagespeed|pagespeed insights|"
+            r"web vitals|sitemap|schema\.org|json-?ld|search console|webmaster|lighthouse|axe|"
+            r"wcag|html|css|javascript|wordpress|tilda|cms|robots\.txt|canonical|"
+            r"privacy|gdpr|152-?fz|advertis\w*|marking)\b"
+            r"|сайт|вёрстк|верстк|разметк|продвижен|индексац|вебмастер|"
+            r"поисков\w+ выдач|персональн\w+ данн|роскомнадзор|реклам|маркировк|"
+            r"core web|веб-?витал|показател\w+ загрузк|шрифт"
+        ),
+        "domains": (
+            "github.com", "habr.com", "vc.ru", "searchengineland.com", "sparktoro.com",
+            "developers.google.com", "web.dev", "rkn.gov.ru", "consultant.ru",
+            "pagespeed.web.dev", "ahrefs.com", "semrush.com",
+        ),
+    },
+    "agents": {
+        "title": "Агенты, OpenCode, скиллы, MCP",
+        "keywords": (
+            r"\b(agent|agents|opencode|claude code|codex|skill|skills|mcp|"
+            r"model context protocol|tool[- ]?call\w*|subagent|workflow|prompt|"
+            r"rag|plugin|hooks?|sandbox|autonomous|coding assistant)\b"
+            r"|агент|скилл|нейросет\w+ помощник|ассистент|промпт|плагин"
+        ),
+        "domains": (
+            "github.com", "opencode.ai", "news.ycombinator.com", "habr.com",
+            "reddit.com", "docs.anthropic.com", "modelcontextprotocol.io",
+        ),
+    },
+}
+TOPIC_ANY = {"title": "без тематического фильтра", "keywords": None, "domains": ()}
+
+STOPWORDS = {
+    "the", "a", "an", "of", "for", "and", "or", "to", "in", "on", "with", "without",
+    "from", "by", "at", "as", "is", "are", "be", "open", "source", "new", "best",
+    "top", "how", "what", "why", "guide", "review", "vs", "using", "use", "tools",
+    "tool", "apps", "app", "free", "online", "local", "models", "model",
+}
+# Слова, по которым осмысленно искать в GitHub/HF/HN, если запрос по-русски.
+PREFERRED_KW = {
+    "ocr", "tts", "stt", "asr", "whisper", "rag", "mcp", "llm", "slm", "gguf",
+    "lora", "agent", "agents", "vlm", "embedding", "embeddings", "qwen", "llama",
+    "mistral", "deepseek", "skills", "skill", "opencode", "plugin", "plugins",
+    "core", "vitals", "cwv", "lcp", "inp", "cls", "seo", "geo", "aeo", "vram",
+    "ggml", "llamacpp", "ollama", "prompt", "prompts", "json", "api", "cli",
+}
+
+
+def query_keywords(query: str, maxn: int = 3) -> list[str]:
+    """Вытащить из запроса англоязычные ключевые слова для GitHub/HF/HN."""
+    toks = re.findall(r"[A-Za-z][A-Za-z0-9._+-]*[A-Za-z0-9]", query or "")
+    toks = [t for t in toks if len(t) >= 2 and t.lower() not in STOPWORDS]
+    pref = sorted([t for t in toks if t.lower() in PREFERRED_KW], key=len, reverse=True)
+    rest = sorted([t for t in toks if t.lower() not in PREFERRED_KW], key=len, reverse=True)
+    out: list[str] = []
+    seen = set()
+    for t in pref + rest:
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out[:maxn]
+
+
+# ---------------- helpers ----------------
+
+def _utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def read_key(filename: str, env_names: tuple[str, ...] = ()) -> str:
+    """Ключ: сначала переменные окружения, потом файлы в CONFIG_DIRS (metasearch, затем opencode)."""
+    for ev in env_names:
+        val = os.environ.get(ev, "").strip()
+        if val:
+            return val
+    for d in CONFIG_DIRS:
+        try:
+            with io.open(os.path.join(d, filename), encoding="utf-8") as f:
+                val = f.read().strip()
+                if val:
+                    return val
+        except Exception:
+            continue
+    return ""
+
+
+def port_open(port: int = PROXY_PORT, host: str = "127.0.0.1") -> bool:
+    s = socket.socket()
+    s.settimeout(0.5)
+    try:
+        s.connect((host, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def strip_tags(text: str) -> str:
+    text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", text or "", flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text or "")).strip()
+
+
+def http_get_text(url: str, timeout: float = 12.0, headers: dict | None = None,
+                  opener=None) -> str:
+    hdrs = {"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    op = opener or urllib.request.build_opener()
+    with op.open(req, timeout=timeout) as r:
+        raw = r.read(MAX_BYTES)
+        enc = r.headers.get_content_charset() or "utf-8"
+    return raw.decode(enc, "replace")
+
+
+def iso_date(value: str) -> str:
+    """Привести дату к YYYY-MM-DD (или пустая строка)."""
+    if not value:
+        return ""
+    value = str(value).strip()
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", value)
+    if m:
+        return m.group(1)
+    try:
+        dt = parsedate_to_datetime(value)
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def make_item(engine: str, rank: int, title: str, url: str, snippet: str = "",
+              date: str = "") -> dict:
+    return {
+        "engine": engine,
+        "rank": rank,
+        "title": re.sub(r"\s+", " ", strip_tags(title or ""))[:200],
+        "url": (url or "").strip(),
+        "snippet": re.sub(r"\s+", " ", strip_tags(snippet or ""))[:320],
+        "date": iso_date(date),
+    }
+
+
+# ---------------- engines ----------------
+
+def fetch_tavily(query: str, timeout: float, limit: int) -> list[dict]:
+    key = read_key("tavily-key.txt", ("TAVILY_API_KEY", "TAVILY_KEY"))
+    if not key:
+        raise RuntimeError("нет ключа Tavily (TAVILY_API_KEY или ~/.config/metasearch/tavily-key.txt)")
+    if not port_open(PROXY_PORT):
+        raise RuntimeError("прокси 7890 закрыт (Tavily из РФ только через VPN-прокси)")
+    body = json.dumps({
+        "query": query,
+        "max_results": max(5, min(int(limit), 10)),
+        "search_depth": "basic",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.tavily.com/search",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + key,
+            "User-Agent": UA,
+        },
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": f"http://{PROXY_HOST}:{PROXY_PORT}",
+                                     "https": f"http://{PROXY_HOST}:{PROXY_PORT}"})
+    )
+    with opener.open(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    out = []
+    for i, it in enumerate(data.get("results") or []):
+        if it.get("url"):
+            out.append(make_item("tavily", i + 1, it.get("title") or "",
+                                 it["url"], it.get("content") or "",
+                                 it.get("published_date") or ""))
+    return out[:limit]
+
+
+def fetch_ddg(query: str, timeout: float, limit: int) -> list[dict]:
+    text = http_get_text(
+        "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query),
+        timeout=timeout,
+    )
+    out = []
+    for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', text, re.S):
+        href = html.unescape(m.group(1))
+        if "uddg=" in href:
+            try:
+                href = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query).get("uddg", [href])[0]
+            except Exception:
+                pass
+        if href.startswith("//"):
+            href = "https:" + href
+        if not href.startswith("http"):
+            continue
+        title = strip_tags(m.group(2))
+        if not title or len(title) < 4:
+            continue
+        snippet = ""
+        tail = text[m.end():m.end() + 1600]
+        ms = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', tail, re.S)
+        if ms:
+            snippet = strip_tags(ms.group(1))
+        out.append(make_item("ddg", len(out) + 1, title, href, snippet))
+        if len(out) >= limit:
+            break
+    if not out:
+        raise RuntimeError("DDG не отдал выдачу (антибот/202)")
+    return out
+
+
+def fetch_bing(query: str, timeout: float, limit: int) -> list[dict]:
+    text = http_get_text(
+        "https://www.bing.com/search?format=rss&q=" + urllib.parse.quote(query),
+        timeout=timeout,
+    )
+    out = []
+    root = ET.fromstring(text)
+    for it in root.iter("item"):
+        title = strip_tags(it.findtext("title") or "")
+        link = (it.findtext("link") or "").strip()
+        if not title or not link.startswith("http"):
+            continue
+        out.append(make_item("bing", len(out) + 1, title, link,
+                             it.findtext("description") or "",
+                             it.findtext("pubDate") or ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_github(query: str, timeout: float, limit: int) -> list[dict]:
+    per_page = max(5, min(int(limit), 10))
+    headers = {"User-Agent": "metasearch", "Accept": "application/vnd.github+json"}
+    tok = read_key("github-token.txt", ("GITHUB_TOKEN", "GH_TOKEN"))
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+
+    def gh_search(q: str) -> list[dict]:
+        url = (
+            "https://api.github.com/search/repositories?q="
+            + urllib.parse.quote(q)
+            + f"&per_page={per_page}"
+        )
+        req = urllib.request.Request(url, headers=headers)
+        with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        items = []
+        for it in data.get("items") or []:
+            fn = it.get("full_name")
+            if not fn:
+                continue
+            extra = []
+            if it.get("description"):
+                extra.append(it["description"])
+            lang = it.get("language")
+            stars = it.get("stargazers_count")
+            pushed = iso_date(it.get("pushed_at") or it.get("updated_at") or "")
+            meta = f"★ {stars}" if stars is not None else ""
+            if lang:
+                meta += f" · {lang}"
+            if pushed:
+                meta += f" · pushed {pushed}"
+            if meta:
+                extra.append(meta)
+            items.append(make_item("github", len(items) + 1, fn, it.get("html_url") or
+                                   ("https://github.com/" + fn), " | ".join(extra), pushed))
+        return items
+
+    kws = query_keywords(query)
+    used = query
+    if re.search(r"[А-Яа-яЁё]", query) and kws:
+        used = " ".join(kws[:2])
+    out = gh_search(used)
+    if not out and kws and used != kws[0]:
+        out = gh_search(kws[0])
+    return out
+
+
+def fetch_hf(query: str, timeout: float, limit: int) -> list[dict]:
+    """Hugging Face: поиск моделей по имени/тегам (официальный API, без ключа)."""
+    kws = query_keywords(query, 2)
+    if not kws:
+        return []
+    out: list[dict] = []
+    seen = set()
+    for kw in kws:
+        url = (
+            "https://huggingface.co/api/models?search="
+            + urllib.parse.quote(kw)
+            + f"&sort=downloads&direction=-1&limit={max(3, min(int(limit), 6))}"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "metasearch", "Accept": "application/json"})
+        try:
+            with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            continue
+        for m in data if isinstance(data, list) else []:
+            mid = m.get("id")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            tags = ", ".join((m.get("tags") or [])[:5])
+            sn = " · ".join(x for x in [
+                f"поиск: {kw}",
+                m.get("pipeline_tag") or "",
+                f"downloads {m.get('downloads')}" if m.get("downloads") is not None else "",
+                f"likes {m.get('likes')}" if m.get("likes") is not None else "",
+                tags,
+            ] if x)
+            out.append(make_item("hf", len(out) + 1, mid, "https://huggingface.co/" + mid,
+                                 sn, m.get("lastModified") or ""))
+        if out:
+            break
+    return out[:limit]
+
+
+def fetch_hn(query: str, timeout: float, limit: int) -> list[dict]:
+    def hn_search(q: str) -> list[dict]:
+        url = (
+            "https://hn.algolia.com/api/v1/search?tags=story&query="
+            + urllib.parse.quote(q)
+            + f"&hitsPerPage={max(5, min(int(limit), 10))}"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "metasearch", "Accept": "*/*"})
+        with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        items = []
+        for h in data.get("hits") or []:
+            title = h.get("title") or ""
+            if not title:
+                continue
+            link = h.get("url") or ("https://news.ycombinator.com/item?id=%s" % h.get("objectID", ""))
+            sn = "points %s · comments %s · %s" % (
+                h.get("points"), h.get("num_comments"), h.get("author") or "")
+            items.append(make_item("hn", len(items) + 1, title, link, sn,
+                                   h.get("created_at") or ""))
+        return items
+
+    kws = query_keywords(query)
+    used = query
+    if re.search(r"[А-Яа-яЁё]", query) and kws:
+        used = " ".join(kws[:2])
+    out = hn_search(used)
+    if not out and kws and used != kws[0]:
+        out = hn_search(kws[0])
+    return out
+
+
+ENGINE_FETCH = {
+    "tavily": fetch_tavily,
+    "ddg": fetch_ddg,
+    "bing": fetch_bing,
+    "github": fetch_github,
+    "hf": fetch_hf,
+    "hn": fetch_hn,
+}
+
+
+# ---------------- merge / rank ----------------
+
+def canonical_url(url: str) -> str:
+    """Ключ дедупликации: https, хост без www, без якоря и utm/служебных параметров."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        host = p.netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+        drop = {"gclid", "fbclid", "yclid", "mc_cid", "mc_eid", "ref", "ref_src"}
+        q = []
+        for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True):
+            lk = k.lower()
+            if lk.startswith("utm_") or lk in drop:
+                continue
+            q.append((k, v))
+        q.sort()
+        path = p.path.rstrip("/") or "/"
+        return urllib.parse.urlunsplit(("https", host, path, urllib.parse.urlencode(q), ""))
+    except Exception:
+        return url.strip()
+
+
+def merge_results(items: list[dict], k: int = 60) -> list[dict]:
+    """Слияние по canonical URL с RRF-ранжированием (score = сумма 1/(k+rank))."""
+    merged: dict[str, dict] = {}
+    for it in sorted(items, key=lambda x: (ENGINE_ORDER.get(x["engine"], 99), x["rank"])):
+        key = canonical_url(it["url"])
+        cur = merged.get(key)
+        if cur is None:
+            cur = {
+                "url": it["url"],
+                "title": it["title"],
+                "snippet": it["snippet"],
+                "date": it["date"],
+                "engines": [],
+                "ranks": {},
+                "score": 0.0,
+            }
+            merged[key] = cur
+        if not cur["title"] and it["title"]:
+            cur["title"] = it["title"]
+        if not cur["snippet"] and it["snippet"]:
+            cur["snippet"] = it["snippet"]
+        if not cur["date"] and it["date"]:
+            cur["date"] = it["date"]
+        eng = it["engine"]
+        if eng not in cur["engines"]:
+            cur["engines"].append(eng)
+        cur["ranks"][eng] = it["rank"]
+        cur["score"] += 1.0 / (k + it["rank"])
+    results = list(merged.values())
+    for r in results:
+        r["engines"].sort(key=lambda e: ENGINE_ORDER.get(e, 99))
+        r["source"] = "+".join(r["engines"])
+        r["score"] = round(r["score"], 5)
+    results.sort(key=lambda r: (-r["score"], ENGINE_ORDER.get(r["engines"][0], 99),
+                                len(r["title"])))
+    return results
+
+
+def host_of(url: str) -> str:
+    try:
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def apply_topic(results: list[dict], topic: str) -> tuple[list[dict], int]:
+    """Тематический фильтр + бонус к рангу: оставляем релевантное нашей теме.
+
+    Возвращает (оставленные результаты с пересчитанным score, число отброшенных).
+    """
+    preset = TOPIC_ANY if topic in ("any", "raw") else TOPICS[topic]
+    rx = re.compile(preset["keywords"], re.I) if preset.get("keywords") else None
+    domains = tuple(preset.get("domains") or ())
+    kept, dropped = [], 0
+    for r in results:
+        host = host_of(r["url"])
+        pref_domain = any(host == d or host.endswith("." + d) for d in domains)
+        text = " ".join((r.get("title") or "", r.get("snippet") or ""))
+        hit = bool(rx.search(text)) if rx else True
+        # github/hf/hn сами ищут по словам запроса; веб-результатам
+        # предпочтительного домена тематическое совпадение всё равно нужно.
+        query_engine = any(e in ("github", "hf", "hn") for e in r["engines"])
+        if rx and not hit and not (pref_domain and query_engine):
+            dropped += 1
+            continue
+        bonus = 1.0 + (0.35 if pref_domain else 0.0) + (0.15 if hit else 0.0)
+        r["score"] = round(r["score"] * bonus, 5)
+        r["topic_hit"] = hit
+        r["preferred_domain"] = pref_domain
+        kept.append(r)
+    kept.sort(key=lambda r: (-r["score"], ENGINE_ORDER.get(r["engines"][0], 99), len(r["title"])))
+    return kept, dropped
+
+
+def parse_sources(value: str) -> list[str]:
+    names = [x.strip().lower() for x in re.split(r"[, ]+", value or "") if x.strip()]
+    if not names:
+        names = ["web", "github", "hf", "hn"]
+    engines: list[str] = []
+    for n in names:
+        if n in SOURCE_GROUPS:
+            for e in SOURCE_GROUPS[n]:
+                if e not in engines:
+                    engines.append(e)
+        elif n in ENGINE_FETCH:
+            if n not in engines:
+                engines.append(n)
+        else:
+            raise ValueError(n)
+    return engines
+
+
+def search(query: str, sources: str = DEFAULT_SOURCES, limit: int = 15,
+           days: int = 0, timeout: float = 12.0, topic: str = "ai") -> dict:
+    t0 = time.time()
+    engines = parse_sources(sources)
+    if topic not in TOPICS and topic not in ("any", "raw"):
+        raise ValueError("topic:" + topic)
+    engine_limit = max(limit, 8) * 2
+    fetched: list[dict] = []
+    info: dict[str, dict] = {}
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(engines)))
+    try:
+        futs = {pool.submit(ENGINE_FETCH[e], query, timeout, engine_limit): e
+                for e in engines}
+        done, pending = concurrent.futures.wait(futs, timeout=timeout + 1.0)
+        for f in done:
+            e = futs[f]
+            try:
+                res = f.result() or []
+                fetched.extend(res)
+                info[e] = {"n": len(res), "error": None}
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if "timed out" in msg.lower():
+                    msg = "таймаут"
+                info[e] = {"n": 0, "error": msg[:160]}
+        for f in pending:
+            e = futs[f]
+            info[e] = {"n": 0, "error": "таймаут"}
+            f.cancel()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    cutoff = None
+    if days and days > 0:
+        cutoff = time.time() - days * 86400
+    results = merge_results(fetched)
+    if cutoff is not None:
+        kept = []
+        for r in results:
+            if r["date"]:
+                try:
+                    dt = time.mktime(time.strptime(r["date"], "%Y-%m-%d"))
+                except Exception:
+                    kept.append(r)
+                    continue
+                if dt < cutoff:
+                    continue
+            kept.append(r)
+        results = kept
+    results, dropped = apply_topic(results, topic)
+    results = results[:limit]
+    for i, r in enumerate(results, 1):
+        r["rank"] = i
+    return {
+        "query": query,
+        "topic": topic,
+        "topic_title": (TOPIC_ANY if topic in ("any", "raw") else TOPICS[topic])["title"],
+        "elapsed_sec": round(time.time() - t0, 2),
+        "engines": info,
+        "filtered_out": dropped,
+        "count": len(results),
+        "results": results,
+    }
+
+
+def print_table(report: dict) -> None:
+    print(f"Запрос: {report['query']}")
+    print(f"Тема: {report['topic_title']}")
+    parts = []
+    for e, st in report["engines"].items():
+        if st["error"]:
+            parts.append(f"{e}: {st['error']}")
+        else:
+            parts.append(f"{e}: {st['n']}")
+    print(f"Источники: {', '.join(parts)} · {report['elapsed_sec']} с · "
+          f"найдено {report['count']} (отсеяно темой: {report['filtered_out']})")
+    print()
+    if not report["results"]:
+        print("Ничего не найдено.")
+        return
+    for r in report["results"]:
+        print(f"{r['rank']:2}. [{r['score']:.4f}] {r['source']}"
+              + (f"  {r['date']}" if r.get("date") else ""))
+        print(f"    {r['title']}")
+        print(f"    {r['url']}")
+        if r.get("snippet"):
+            print(f"    {r['snippet']}")
+        print()
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
+    p = argparse.ArgumentParser(
+        prog="metasearch",
+        description="Единый метапоиск по интернету: web (Tavily/DDG/Bing), GitHub, Hacker News.",
+    )
+    p.add_argument("query", nargs="+", help="поисковый запрос")
+    p.add_argument("-s", "--source", default=DEFAULT_SOURCES,
+                   help="источники: web, github, hf, hn (или движки: tavily, ddg, bing)")
+    p.add_argument("-t", "--topic", default="ai",
+                   help="наша тема: ai (по умолчанию), hw, sites, agents, any")
+    p.add_argument("-l", "--limit", type=int, default=15, help="максимум результатов (по умолчанию 15)")
+    p.add_argument("--days", type=int, default=0,
+                   help="отбросить датированные результаты старше N дней (без даты остаются)")
+    p.add_argument("--timeout", type=float, default=12.0,
+                   help="таймаут на источники, секунд (по умолчанию 12)")
+    p.add_argument("--json", action="store_true", help="вывести JSON")
+    p.add_argument("--version", action="version", version="metasearch " + VERSION)
+    args = p.parse_args(argv)
+
+    query = " ".join(args.query).strip()
+    if not query:
+        p.error("пустой запрос")
+    try:
+        report = search(query, sources=args.source, limit=max(1, args.limit),
+                        days=max(0, args.days), timeout=max(1.0, args.timeout),
+                        topic=args.topic)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("topic:"):
+            p.error("неизвестная тема %s; допустимо: %s" % (msg[6:], ", ".join(list(TOPICS) + ["any"])))
+        p.error(f"неизвестный источник {exc}; допустимо: web, github, hf, hn, tavily, ddg, bing")
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print_table(report)
+    return 0 if report["results"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
