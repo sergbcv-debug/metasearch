@@ -60,6 +60,19 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(dropped, 0)
         self.assertEqual(len(kept), 1)
 
+    def test_web_result_without_query_terms_dropped(self):
+        items = [
+            ms.make_item("bing", 1, "Форум-заглушка", "https://example.org/forum",
+                         "Мы хотели бы показать здесь описание, но сайт этого не позволяет"),
+            ms.make_item("tavily", 1, "Изменения 152-ФЗ в 2026 году",
+                         "https://example.org/152fz", "что проверить на сайте"),
+        ]
+        kept, dropped = ms.apply_topic(ms.merge_results(items), "sites",
+                                       "152-ФЗ изменения декабрь 2026")
+        self.assertEqual([x["title"] for x in kept], ["Изменения 152-ФЗ в 2026 году"])
+        self.assertEqual(dropped, 1)
+        self.assertTrue(kept[0]["query_hit"])
+
 
 if __name__ == "__main__":
     unittest.main()

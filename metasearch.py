@@ -593,29 +593,54 @@ def host_of(url: str) -> str:
         return ""
 
 
-def apply_topic(results: list[dict], topic: str) -> tuple[list[dict], int]:
-    """Тематический фильтр + бонус к рангу: оставляем релевантное нашей теме.
+def query_terms(query: str) -> list[str]:
+    """Термины запроса для проверки релевантности веб-результатов (грубый стемминг)."""
+    raw = re.findall(r"[A-Za-z0-9][A-Za-z0-9.+_-]{2,}|[А-Яа-яЁё]{4,}", query or "")
+    out = []
+    seen = set()
+    for t in raw:
+        tl = t.lower()
+        if tl in STOPWORDS or tl in seen:
+            continue
+        seen.add(tl)
+        if re.match(r"[А-Яа-яЁё]", tl) and len(tl) >= 5:
+            tl = tl[:4]
+        out.append(tl)
+    return out[:8]
 
+
+def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[dict], int]:
+    """Тематический фильтр + проверка релевантности запросу + бонус к рангу.
+
+    Веб-результаты без единого термина запроса в заголовке/сниппете отбрасываются:
+    иначе широкие слова темы («сайт», «модель») пропускают мусор (форумы, страницы-заглушки).
     Возвращает (оставленные результаты с пересчитанным score, число отброшенных).
     """
     preset = TOPIC_ANY if topic in ("any", "raw") else TOPICS[topic]
     rx = re.compile(preset["keywords"], re.I) if preset.get("keywords") else None
     domains = tuple(preset.get("domains") or ())
+    terms = query_terms(query)
     kept, dropped = [], 0
     for r in results:
         host = host_of(r["url"])
         pref_domain = any(host == d or host.endswith("." + d) for d in domains)
         text = " ".join((r.get("title") or "", r.get("snippet") or ""))
+        tail = text.lower()
         hit = bool(rx.search(text)) if rx else True
+        qhit = any(t in tail for t in terms) if terms else True
         # github/hf/hn сами ищут по словам запроса; веб-результатам
         # предпочтительного домена тематическое совпадение всё равно нужно.
         query_engine = any(e in ("github", "hf", "hn") for e in r["engines"])
         if rx and not hit and not (pref_domain and query_engine):
             dropped += 1
             continue
+        if not query_engine and not qhit:
+            dropped += 1
+            continue
         bonus = 1.0 + (0.35 if pref_domain else 0.0) + (0.15 if hit else 0.0)
         r["score"] = round(r["score"] * bonus, 5)
         r["topic_hit"] = hit
+        r["query_hit"] = qhit
         r["preferred_domain"] = pref_domain
         kept.append(r)
     kept.sort(key=lambda r: (-r["score"], ENGINE_ORDER.get(r["engines"][0], 99), len(r["title"])))
@@ -690,7 +715,7 @@ def search(query: str, sources: str = DEFAULT_SOURCES, limit: int = 15,
                     continue
             kept.append(r)
         results = kept
-    results, dropped = apply_topic(results, topic)
+    results, dropped = apply_topic(results, topic, query)
     results = results[:limit]
     for i, r in enumerate(results, 1):
         r["rank"] = i
