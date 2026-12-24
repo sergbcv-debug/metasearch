@@ -23,6 +23,11 @@ class TestHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             ms.parse_sources("nosuch")
 
+    def test_query_terms_skips_year(self):
+        terms = ms.query_terms("152-ФЗ согласие на обработку персональных данных сайт 2026 штрафы")
+        self.assertNotIn("2026", terms)
+        self.assertTrue(any(t.startswith("перс") for t in terms))
+
     def test_query_keywords(self):
         kw = ms.query_keywords("whisper альтернатива распознавание русской речи офлайн", 3)
         self.assertEqual(kw[0], "whisper")

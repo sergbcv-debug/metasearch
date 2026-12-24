@@ -602,6 +602,8 @@ def query_terms(query: str) -> list[str]:
         tl = t.lower()
         if tl in STOPWORDS or tl in seen:
             continue
+        if re.match(r"^20\d\d$", tl):
+            continue  # год не отличительный термин (ловит случайные страницы)
         seen.add(tl)
         if re.match(r"[А-Яа-яЁё]", tl) and len(tl) >= 5:
             tl = tl[:4]
