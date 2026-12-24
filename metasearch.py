@@ -42,6 +42,8 @@ CONFIG_DIRS = [d for d in [
     CONFIG_DIR,
 ] if d]
 PROXY_HOST, PROXY_PORT = "127.0.0.1", 7890
+CLASH_API = os.environ.get("METASEARCH_CLASH_API", "http://127.0.0.1:9090")
+TAVILY_NODE_HINTS = ("Великобритания", "Нидерланды", "Польша", "США", "Резерв")
 MAX_BYTES = 500000
 
 # Прямое подключение без системного прокси (GitHub API, локальные бесплатные шлюзы).
@@ -242,54 +244,102 @@ def make_item(engine: str, rank: int, title: str, url: str, snippet: str = "",
 
 # ---------------- engines ----------------
 
+def _clash_switch_node(tried: set[str]) -> str | None:
+    """Переключить узел Clash PROXY на подходящий для Tavily (узел Германия даёт 403 CloudFront)."""
+    try:
+        req = urllib.request.Request(CLASH_API + "/proxies/PROXY")
+        with NO_PROXY_OPENER.open(req, timeout=4) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        nodes = list(data.get("all") or [])
+        current = data.get("now")
+        skip = ("DIRECT", "REJECT", "AUTO", "Автовыбор", "finalmask")
+        countries = [n for n in nodes if not any(s in n for s in skip)]
+        preferred: list[str] = []
+        for hint in TAVILY_NODE_HINTS:
+            for n in countries:
+                if hint in n and n not in preferred:
+                    preferred.append(n)
+        rest = [n for n in countries if n not in preferred and "Герман" not in n]
+        for n in preferred + rest:
+            if n == current or n in tried:
+                continue
+            try:
+                put = urllib.request.Request(
+                    CLASH_API + "/proxies/PROXY", method="PUT",
+                    data=json.dumps({"name": n}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with NO_PROXY_OPENER.open(put, timeout=4) as r:
+                    r.read()
+            except Exception:
+                continue
+            tried.add(n)
+            time.sleep(1.3)
+            return n
+    except Exception:
+        return None
+    return None
+
+
 def fetch_tavily(query: str, timeout: float, limit: int) -> list[dict]:
     key = read_key("tavily-key.txt", ("TAVILY_API_KEY", "TAVILY_KEY"))
     if not key:
         raise RuntimeError("нет ключа Tavily (TAVILY_API_KEY или ~/.config/metasearch/tavily-key.txt)")
     if not port_open(PROXY_PORT):
         raise RuntimeError("прокси 7890 закрыт (Tavily из РФ только через VPN-прокси)")
-    body = json.dumps({
-        "query": query,
-        "max_results": max(5, min(int(limit), 10)),
-        "search_depth": "basic",
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.tavily.com/search",
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + key,
-            "User-Agent": UA,
-        },
-    )
+    deadline = time.time() + timeout
+    tried: set[str] = set()
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": f"http://{PROXY_HOST}:{PROXY_PORT}",
                                      "https": f"http://{PROXY_HOST}:{PROXY_PORT}"})
     )
-    try:
-        with opener.open(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        body = ""
+    last_err = None
+    for _attempt in range(4):
+        remaining = deadline - time.time()
+        if remaining < 1.5:
+            break
+        body = json.dumps({
+            "query": query,
+            "max_results": max(5, min(int(limit), 10)),
+            "search_depth": "basic",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.tavily.com/search",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + key,
+                "User-Agent": UA,
+            },
+        )
         try:
-            body = exc.read(400).decode("utf-8", "replace")
-        except Exception:
-            pass
-        if exc.code == 403 and "Request blocked" in body:
-            raise RuntimeError(
-                "Tavily 403: узел VPN-прокси заблокирован CloudFront — смени узел "
-                "(24.12 работал Великобритания, Германия давала 403)"
-            ) from None
-        if exc.code in (401, 403):
-            raise RuntimeError(f"Tavily {exc.code}: проверь ключ ({body[:80].strip()})") from None
-        raise RuntimeError(f"Tavily HTTP {exc.code}") from None
-    out = []
-    for i, it in enumerate(data.get("results") or []):
-        if it.get("url"):
-            out.append(make_item("tavily", i + 1, it.get("title") or "",
-                                 it["url"], it.get("content") or "",
-                                 it.get("published_date") or ""))
-    return out[:limit]
+            with opener.open(req, timeout=min(remaining, 6.0)) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            out = []
+            for i, it in enumerate(data.get("results") or []):
+                if it.get("url"):
+                    out.append(make_item("tavily", i + 1, it.get("title") or "",
+                                         it["url"], it.get("content") or "",
+                                         it.get("published_date") or ""))
+            return out[:limit]
+        except urllib.error.HTTPError as exc:
+            body_txt = ""
+            try:
+                body_txt = exc.read(400).decode("utf-8", "replace")
+            except Exception:
+                pass
+            blocked = exc.code == 403 and ("Request blocked" in body_txt or "could not be satisfied" in body_txt)
+            if blocked:
+                last_err = "Tavily 403: узел VPN-прокси заблокирован CloudFront"
+                node = _clash_switch_node(tried)
+                if node:
+                    last_err += f" (переключил на {node})"
+                    continue
+                raise RuntimeError(last_err + "; не удалось подобрать узел") from None
+            if exc.code in (401, 403):
+                raise RuntimeError(f"Tavily {exc.code}: проверь ключ ({body_txt[:80].strip()})") from None
+            raise RuntimeError(f"Tavily HTTP {exc.code}") from None
+    raise RuntimeError(last_err or "Tavily: таймаут/нет ответа")
 
 
 def fetch_ddg(query: str, timeout: float, limit: int) -> list[dict]:
