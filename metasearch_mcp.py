@@ -36,7 +36,8 @@ TOOLS = [
         "name": "metasearch",
         "description": (
             "Наш метапоиск по интернету под узкую тему: параллельно опрашивает веб "
-            "(Tavily через прокси 7890, DuckDuckGo, Bing), GitHub, Hugging Face и Hacker News, "
+            "(Tavily через прокси 7890, DuckDuckGo, Bing), SearXNG (если задан URL), GitHub, "
+            "Hugging Face и Hacker News, "
             "убирает дубли по URL и ранжирует (RRF). Возвращает список: ранг, источники, дата, "
             "заголовок, ссылка, сниппет. Темы: ai (по умолчанию) — ИИ-инструменты, модели, "
             "сервисы; hw — локальные модели под 6 ГБ GPU/CPU; sites — сайты, SEO/GEO/AEO, "
@@ -60,8 +61,8 @@ TOOLS = [
                 },
                 "sources": {
                     "type": "string",
-                    "default": metasearch.DEFAULT_SOURCES,
-                    "description": "Источники через запятую: web,github,hf,hn или движки tavily,ddg,bing",
+                    "default": metasearch.default_sources(),
+                    "description": "Источники через запятую: web,searx,github,hf,hn или движки tavily,ddg,bing,searx",
                 },
                 "limit": {
                     "type": "integer",
@@ -84,6 +85,26 @@ TOOLS = [
                 },
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "rate_link",
+        "description": (
+            "Записать в журнал полезности ссылку из выдачи metasearch: useful / partial / junk "
+            "(append-only JSONL, ~/.config/metasearch/usage.jsonl или METASEARCH_USAGE_LOG). "
+            "Нужно для будущей настройки весов источников и доменов по реальной пользе."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "minLength": 8, "description": "Ссылка из результата"},
+                "verdict": {"type": "string", "enum": ["useful", "partial", "junk"],
+                            "description": "Оценка: полезно / частично / мусор"},
+                "query": {"type": "string", "description": "По какому запросу найдена"},
+                "note": {"type": "string", "description": "Короткая заметка, почему"},
+            },
+            "required": ["url", "verdict"],
             "additionalProperties": False,
         },
     }
@@ -145,7 +166,7 @@ def call_metasearch(args: dict) -> dict:
         return text_result(
             "topic must be one of: " + ", ".join(list(metasearch.TOPICS) + ["any"]), True
         )
-    sources = str(args.get("sources") or metasearch.DEFAULT_SOURCES).strip()
+    sources = str(args.get("sources") or metasearch.default_sources()).strip()
     try:
         limit = int(args.get("limit", 10))
     except Exception:
@@ -168,6 +189,24 @@ def call_metasearch(args: dict) -> dict:
         return text_result(f"metasearch error: {exc}", True)
     text = json.dumps(report, ensure_ascii=False, indent=2) if fmt == "json" else format_md(report)
     return text_result(text, False)
+
+
+def call_rate_link(args: dict) -> dict:
+    url = str(args.get("url") or "").strip()
+    verdict = str(args.get("verdict") or "").strip().lower()
+    if not url:
+        return text_result("Missing required argument: url", True)
+    try:
+        e = metasearch.record_feedback(url, verdict, query=str(args.get("query") or ""),
+                                       note=str(args.get("note") or ""), via="mcp")
+    except ValueError as exc:
+        return text_result(str(exc), True)
+    st = metasearch.feedback_stats()
+    c = st["by_domain"].get(e["domain"], {})
+    txt = (f"Записано в журнал: {e['verdict']} · {e['domain']} · {e['url']}\n"
+           f"домен {e['domain']}: полезно {c.get('useful', 0)} / частично {c.get('partial', 0)} "
+           f"/ мусор {c.get('junk', 0)} · всего в журнале {st['total']}")
+    return text_result(txt, False)
 
 
 def handle(msg: dict) -> dict | None:
@@ -201,13 +240,15 @@ def handle(msg: dict) -> dict | None:
     if method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        if name != "metasearch":
-            return {"jsonrpc": "2.0", "id": mid,
-                    "result": text_result(f"Unknown tool: {name}", True)}
-        try:
-            res = call_metasearch(arguments)
-        except Exception as exc:  # noqa: BLE001
-            res = text_result(f"metasearch error: {exc}", True)
+        if name == "metasearch":
+            try:
+                res = call_metasearch(arguments)
+            except Exception as exc:  # noqa: BLE001
+                res = text_result(f"metasearch error: {exc}", True)
+        elif name == "rate_link":
+            res = call_rate_link(arguments)
+        else:
+            res = text_result(f"Unknown tool: {name}", True)
         return {"jsonrpc": "2.0", "id": mid, "result": res}
     if method == "resources/list":
         return {"jsonrpc": "2.0", "id": mid, "result": {"resources": []}}

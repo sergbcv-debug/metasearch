@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """metasearch — MVP единого метапоиска по интернету.
 
-Один запрос -> параллельно несколько источников (web: Tavily/DDG/Bing,
-GitHub, Hacker News) -> нормализация URL, дедупликация, RRF-ранжирование ->
-единый список: заголовок, ссылка, источник, дата, сниппет.
+Один запрос -> параллельно несколько источников (web: Tavily/DDG/Bing, SearXNG
+(self-hosted, если задан URL), GitHub, Hugging Face, Hacker News) -> нормализация
+URL, дедупликация, RRF-ранжирование -> единый список: заголовок, ссылка,
+источник, дата, сниппет.
 
 Запуск:
   python metasearch.py "запрос"
@@ -49,15 +50,16 @@ MAX_BYTES = 500000
 # Прямое подключение без системного прокси (GitHub API, локальные бесплатные шлюзы).
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-ENGINES = ("tavily", "ddg", "bing", "github", "hf", "hn")
+ENGINES = ("tavily", "ddg", "bing", "searx", "github", "hf", "hn")
 SOURCE_GROUPS = {
     "web": ("tavily", "ddg", "bing"),
+    "searx": ("searx",),
     "github": ("github",),
     "hf": ("hf",),
     "hn": ("hn",),
 }
 ENGINE_ORDER = {e: i for i, e in enumerate(ENGINES)}
-DEFAULT_SOURCES = "web,github,hf,hn"
+DEFAULT_SOURCES = "web,github,hf,hn"  # без searx; при настроенном URL default_sources() добавит searx
 
 # Узкие профили под наши задачи (по умолчанию — ai: ИИ-инструменты, модели, сервисы).
 TOPICS = {
@@ -395,6 +397,42 @@ def fetch_bing(query: str, timeout: float, limit: int) -> list[dict]:
     return out
 
 
+def searx_url() -> str:
+    return read_key("searx-url.txt", ("METASEARCH_SEARX_URL", "SEARXNG_URL")).strip().rstrip("/")
+
+
+def default_sources() -> str:
+    return "web,searx,github,hf,hn" if searx_url() else "web,github,hf,hn"
+
+
+def fetch_searx(query: str, timeout: float, limit: int) -> list[dict]:
+    """Self-hosted SearXNG (JSON API): агрегирует Google/Bing/DDG и др. на нашем сервере."""
+    base = searx_url()
+    if not base:
+        raise RuntimeError("SearXNG не настроен (SEARXNG_URL или searx-url.txt)")
+    lang = "ru-RU" if re.search(r"[А-Яа-яЁё]", query) else "en-US"
+    params = urllib.parse.urlencode({"q": query, "format": "json", "language": lang})
+    req = urllib.request.Request(base + "/search?" + params,
+                                 headers={"User-Agent": UA, "Accept": "application/json"})
+    with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    cap = max(12, min(int(limit), 30))
+    out = []
+    for it in data.get("results") or []:
+        url = it.get("url") or ""
+        title = it.get("title") or ""
+        if not url.startswith("http") or not title:
+            continue
+        sn = it.get("content") or it.get("snippet") or ""
+        date = it.get("publishedDate") or it.get("pubdate") or it.get("published_date") or ""
+        out.append(make_item("searx", len(out) + 1, title, url, sn, date))
+        if len(out) >= cap:
+            break
+    if not out:
+        raise RuntimeError("SearXNG: 0 результатов")
+    return out
+
+
 def fetch_github(query: str, timeout: float, limit: int) -> list[dict]:
     per_page = max(5, min(int(limit), 10))
     headers = {"User-Agent": "metasearch", "Accept": "application/vnd.github+json"}
@@ -518,6 +556,7 @@ ENGINE_FETCH = {
     "tavily": fetch_tavily,
     "ddg": fetch_ddg,
     "bing": fetch_bing,
+    "searx": fetch_searx,
     "github": fetch_github,
     "hf": fetch_hf,
     "hn": fetch_hn,
@@ -649,10 +688,10 @@ def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[
     return kept, dropped
 
 
-def parse_sources(value: str) -> list[str]:
+def parse_sources(value: str | None) -> list[str]:
     names = [x.strip().lower() for x in re.split(r"[, ]+", value or "") if x.strip()]
     if not names:
-        names = ["web", "github", "hf", "hn"]
+        names = ["web", "searx", "github", "hf", "hn"] if searx_url() else ["web", "github", "hf", "hn"]
     engines: list[str] = []
     for n in names:
         if n in SOURCE_GROUPS:
@@ -667,7 +706,106 @@ def parse_sources(value: str) -> list[str]:
     return engines
 
 
-def search(query: str, sources: str = DEFAULT_SOURCES, limit: int = 15,
+FEEDBACK_VERDICTS = ("useful", "partial", "junk")
+
+
+def usage_log_path() -> str:
+    return os.environ.get("METASEARCH_USAGE_LOG") or os.path.join(
+        os.path.expanduser("~"), ".config", "metasearch", "usage.jsonl")
+
+
+def record_feedback(url: str, verdict: str, query: str = "", note: str = "",
+                    source: str = "", via: str = "cli", path: str | None = None) -> dict:
+    """Добавить запись в журнал полезности ссылок (append-only JSONL)."""
+    verdict = (verdict or "").strip().lower()
+    if verdict not in FEEDBACK_VERDICTS:
+        raise ValueError("verdict must be useful|partial|junk")
+    url = (url or "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("url must be http(s)")
+    path = path or usage_log_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    entry = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "verdict": verdict,
+        "url": url,
+        "canonical": canonical_url(url),
+        "domain": host_of(url),
+        "query": (query or "").strip()[:300],
+        "note": (note or "").strip()[:300],
+        "source": (source or "").strip()[:40],
+        "via": via,
+    }
+    with io.open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def load_feedback(path: str | None = None) -> list[dict]:
+    path = path or usage_log_path()
+    out: list[dict] = []
+    try:
+        with io.open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except Exception:
+                    continue
+    except FileNotFoundError:
+        return []
+    return out
+
+
+def feedback_stats(entries: list[dict] | None = None, path: str | None = None) -> dict:
+    """Сводка журнала: по доменам, источникам и вердиктам."""
+    if entries is None:
+        entries = load_feedback(path)
+    def blank():
+        return {v: 0 for v in FEEDBACK_VERDICTS} | {"total": 0}
+    by_domain: dict[str, dict] = {}
+    by_source: dict[str, dict] = {}
+    by_verdict = {v: 0 for v in FEEDBACK_VERDICTS}
+    for e in entries:
+        v = e.get("verdict")
+        if v not in FEEDBACK_VERDICTS:
+            continue
+        dom = e.get("domain") or host_of(e.get("url") or "") or "?"
+        src = e.get("source") or "?"
+        by_verdict[v] += 1
+        for bucket, key in ((by_domain, dom), (by_source, src)):
+            b = bucket.setdefault(key, blank())
+            b[v] += 1
+            b["total"] += 1
+    return {"total": sum(by_verdict.values()), "by_verdict": by_verdict,
+            "by_domain": by_domain, "by_source": by_source}
+
+
+def print_feedback_stats(entries: list[dict] | None = None, path: str | None = None) -> None:
+    st = feedback_stats(entries, path)
+    print(f"Журнал полезности ссылок: {st['total']} записей "
+          f"(полезно {st['by_verdict']['useful']}, частично {st['by_verdict']['partial']}, "
+          f"мусор {st['by_verdict']['junk']}) · {path or usage_log_path()}")
+    if not st["total"]:
+        print("Пусто. Отметить: metasearch.py \"<запрос>\" --mark <URL> --verdict useful|partial|junk [--note ...]")
+        return
+    print("\nПо доменам (полезных/всего):")
+    for dom, c in sorted(st["by_domain"].items(), key=lambda kv: (-kv[1]["total"], kv[0]))[:25]:
+        print(f"  {dom:28} всего {c['total']:2} · полезно {c['useful']:2} · "
+              f"частично {c['partial']:2} · мусор {c['junk']:2}")
+    print("\nПо источникам:")
+    for src, c in sorted(st["by_source"].items(), key=lambda kv: (-kv[1]["total"], kv[0]))[:15]:
+        print(f"  {src:12} всего {c['total']:2} · полезно {c['useful']:2} · "
+              f"частично {c['partial']:2} · мусор {c['junk']:2}")
+
+
+def search(query: str, sources: str | None = None, limit: int = 15,
            days: int = 0, timeout: float = 12.0, topic: str = "ai") -> dict:
     t0 = time.time()
     engines = parse_sources(sources)
@@ -762,11 +900,12 @@ def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     p = argparse.ArgumentParser(
         prog="metasearch",
-        description="Единый метапоиск по интернету: web (Tavily/DDG/Bing), GitHub, Hacker News.",
+        description="Единый метапоиск по интернету: web (Tavily/DDG/Bing), SearXNG, GitHub, HF, HN; журнал полезности ссылок.",
     )
-    p.add_argument("query", nargs="+", help="поисковый запрос")
-    p.add_argument("-s", "--source", default=DEFAULT_SOURCES,
-                   help="источники: web, github, hf, hn (или движки: tavily, ddg, bing)")
+    p.add_argument("query", nargs="*", help="поисковый запрос (или текст запроса при --mark)")
+    p.add_argument("-s", "--source", default=None,
+                   help="источники: web, searx, github, hf, hn (или движки: tavily, ddg, bing, searx); "
+                        "по умолчанию web[,searx],github,hf,hn")
     p.add_argument("-t", "--topic", default="ai",
                    help="наша тема: ai (по умолчанию), hw, sites, agents, any")
     p.add_argument("-l", "--limit", type=int, default=15, help="максимум результатов (по умолчанию 15)")
@@ -775,12 +914,37 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=12.0,
                    help="таймаут на источники, секунд (по умолчанию 12)")
     p.add_argument("--json", action="store_true", help="вывести JSON")
+    p.add_argument("--mark", metavar="URL",
+                   help="записать ссылку в журнал полезности (--verdict); поиск не запускается")
+    p.add_argument("--verdict", choices=FEEDBACK_VERDICTS, help="оценка ссылки для --mark")
+    p.add_argument("--note", default="", help="заметка к оценке ссылки (для --mark)")
+    p.add_argument("--stats", action="store_true", help="показать сводку журнала полезности ссылок")
     p.add_argument("--version", action="version", version="metasearch " + VERSION)
     args = p.parse_args(argv)
 
     query = " ".join(args.query).strip()
+    if args.stats and not args.mark:
+        print_feedback_stats()
+        return 0
+    if args.mark:
+        if not args.verdict:
+            p.error("для --mark нужен --verdict useful|partial|junk")
+        try:
+            entry = record_feedback(args.mark, args.verdict, query=query, note=args.note, via="cli")
+        except ValueError as exc:
+            p.error(str(exc))
+        st = feedback_stats()
+        c = st["by_domain"].get(entry["domain"], {})
+        print(f"Записано в журнал: {entry['verdict']} · {entry['domain']} · {entry['url']}")
+        if entry["query"]:
+            print(f"  запрос: {entry['query']}")
+        if entry["note"]:
+            print(f"  заметка: {entry['note']}")
+        print(f"  домен {entry['domain']}: полезно {c.get('useful', 0)} / частично "
+              f"{c.get('partial', 0)} / мусор {c.get('junk', 0)} · всего в журнале {st['total']}")
+        return 0
     if not query:
-        p.error("пустой запрос")
+        p.error("пустой запрос (или используйте --mark URL --verdict ... / --stats)")
     try:
         report = search(query, sources=args.source, limit=max(1, args.limit),
                         days=max(0, args.days), timeout=max(1.0, args.timeout),
@@ -789,11 +953,12 @@ def main(argv: list[str] | None = None) -> int:
         msg = str(exc)
         if msg.startswith("topic:"):
             p.error("неизвестная тема %s; допустимо: %s" % (msg[6:], ", ".join(list(TOPICS) + ["any"])))
-        p.error(f"неизвестный источник {exc}; допустимо: web, github, hf, hn, tavily, ddg, bing")
+        p.error(f"неизвестный источник {exc}; допустимо: web, searx, github, hf, hn, tavily, ddg, bing")
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print_table(report)
+        print("Оценить ссылку: --mark <URL> --verdict useful|partial|junk [--note \"...\"] (сводка: --stats)")
     return 0 if report["results"] else 1
 
 

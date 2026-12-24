@@ -17,11 +17,31 @@ class TestHelpers(unittest.TestCase):
 
     def test_parse_sources(self):
         self.assertEqual(ms.parse_sources("web"), ["tavily", "ddg", "bing"])
+        self.assertEqual(ms.parse_sources("searx"), ["searx"])
         self.assertEqual(ms.parse_sources("github,hf,hn"), ["github", "hf", "hn"])
-        self.assertEqual(ms.parse_sources(""), ["tavily", "ddg", "bing", "github", "hf", "hn"])
         self.assertEqual(ms.parse_sources("tavily,ddg"), ["tavily", "ddg"])
         with self.assertRaises(ValueError):
             ms.parse_sources("nosuch")
+
+    def test_feedback_record_stats_and_validation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "usage.jsonl")
+            e1 = ms.record_feedback("https://habr.com/ru/articles/966846/?utm_source=x",
+                                    "useful", query="OCR", note="сравнение", path=p)
+            ms.record_feedback("https://spam.example/b", "junk", query="OCR", path=p)
+            self.assertEqual(e1["domain"], "habr.com")
+            self.assertEqual(e1["canonical"], ms.canonical_url("https://habr.com/ru/articles/966846/?utm_source=x"))
+            self.assertEqual(len(ms.load_feedback(p)), 2)
+            st = ms.feedback_stats(path=p)
+            self.assertEqual(st["total"], 2)
+            self.assertEqual(st["by_verdict"]["useful"], 1)
+            self.assertEqual(st["by_domain"]["habr.com"]["useful"], 1)
+            self.assertEqual(st["by_domain"]["spam.example"]["junk"], 1)
+            with self.assertRaises(ValueError):
+                ms.record_feedback("https://x.example", "bad", path=p)
+            with self.assertRaises(ValueError):
+                ms.record_feedback("ftp://x.example", "useful", path=p)
 
     def test_query_terms_skips_year(self):
         terms = ms.query_terms("152-ФЗ согласие на обработку персональных данных сайт 2026 штрафы")
