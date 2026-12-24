@@ -23,6 +23,7 @@ import re
 import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -265,8 +266,23 @@ def fetch_tavily(query: str, timeout: float, limit: int) -> list[dict]:
         urllib.request.ProxyHandler({"http": f"http://{PROXY_HOST}:{PROXY_PORT}",
                                      "https": f"http://{PROXY_HOST}:{PROXY_PORT}"})
     )
-    with opener.open(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode("utf-8", "replace"))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read(400).decode("utf-8", "replace")
+        except Exception:
+            pass
+        if exc.code == 403 and "Request blocked" in body:
+            raise RuntimeError(
+                "Tavily 403: узел VPN-прокси заблокирован CloudFront — смени узел "
+                "(24.12 работал Великобритания, Германия давала 403)"
+            ) from None
+        if exc.code in (401, 403):
+            raise RuntimeError(f"Tavily {exc.code}: проверь ключ ({body[:80].strip()})") from None
+        raise RuntimeError(f"Tavily HTTP {exc.code}") from None
     out = []
     for i, it in enumerate(data.get("results") or []):
         if it.get("url"):
