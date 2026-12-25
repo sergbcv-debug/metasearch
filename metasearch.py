@@ -32,7 +32,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.8.4"
+VERSION = "0.8.5"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -631,7 +631,14 @@ def fetch_page_text(url: str, timeout: float = 10.0, ttl: int | None = None) -> 
     if cached:
         return cached, "cache"
     key = read_key("firecrawl-key.txt", ("FIRECRAWL_API_KEY", "FIRECRAWL_KEY"))
-    payload = json.dumps({"url": url, "formats": ["markdown"], "onlyMainContent": True}).encode("utf-8")
+    sc_obj = {"url": url, "formats": ["markdown"], "onlyMainContent": True}
+    inc = [t.strip() for t in (os.environ.get("METASEARCH_SCRAPE_INCLUDE_TAGS") or "").split(",") if t.strip()]
+    exc = [t.strip() for t in (os.environ.get("METASEARCH_SCRAPE_EXCLUDE_TAGS") or "").split(",") if t.strip()]
+    if inc:
+        sc_obj["includeTags"] = inc
+    if exc:
+        sc_obj["excludeTags"] = exc
+    payload = json.dumps(sc_obj).encode("utf-8")
     headers = {"Content-Type": "application/json", "User-Agent": UA}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -749,6 +756,22 @@ def _firecrawl_paper_url(it: dict) -> str:
     return u if u.startswith("http") else ""
 
 
+FIRECRAWL_CATEGORIES_ALLOWED = ("research", "pdf", "developer", "gov")
+
+
+def _firecrawl_env_options() -> dict:
+    """Опциональные параметры Firecrawl /v2/search из env: categories (research|pdf|developer|gov), excludeDomains."""
+    opts: dict = {}
+    cats = [c.strip().lower() for c in (os.environ.get("METASEARCH_FIRECRAWL_CATEGORIES") or "").split(",") if c.strip()]
+    cats = [c for c in cats if c in FIRECRAWL_CATEGORIES_ALLOWED]
+    if cats:
+        opts["categories"] = cats
+    ex = [d.strip() for d in (os.environ.get("METASEARCH_FIRECRAWL_EXCLUDE") or "").split(",") if d.strip()]
+    if ex:
+        opts["excludeDomains"] = ex[:100]
+    return opts
+
+
 def fetch_firecrawl(query: str, timeout: float, limit: int, intent: str = "", topic: str = "",
                     days: int = 0) -> list[dict]:
     """Firecrawl Search (POST /v2/search): web + papers (+ news для news-интента), date из --days."""
@@ -759,6 +782,7 @@ def fetch_firecrawl(query: str, timeout: float, limit: int, intent: str = "", to
     if topic in ("ai", "search", "hw", "agents", "science"):
         sources.append("papers")
     payload_obj = {"query": query, "limit": max(5, min(int(limit), 10)), "sources": sources}
+    payload_obj.update(_firecrawl_env_options())
     if days and days > 0:
         payload_obj["date"] = {"from": time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))}
     payload = json.dumps(payload_obj).encode("utf-8")
@@ -900,19 +924,25 @@ SEARX_EXTRA_ENGINES = (
     "habrahabr,hackernews,huggingface,huggingface datasets,huggingface spaces,"
     "stackoverflow,mdn,pypi"
 )  # duckduckgo web убран: хрупкий парсер deep_preload_link (parsing error)
+# News-интент: явный список (news-движки + general web) вместо categories=general,news —
+# categories тянул переводчики (lingva/dictzone/mymemory) и currency, запрос шёл 1,5 с вместо 0,6 с.
+SEARX_NEWS_ENGINES = (
+    "bing,duckduckgo,brave,yandex,"
+    "bing news,duckduckgo news,google news,reuters,wikinews,brave.news"
+)
 
 
 def fetch_searx(query: str, timeout: float, limit: int, lang: str = "", intent: str = "") -> list[dict]:
-    """Self-hosted SearXNG (JSON API): general + IT-движки; news-интент — категория news."""
+    """Self-hosted SearXNG (JSON API): general + IT-движки; news-интент — news-движки + web."""
     base = searx_url()
     if not base:
         raise RuntimeError("SearXNG не настроен (SEARXNG_URL или searx-url.txt)")
     language = _searx_language(lang) or ("ru-RU" if re.search(r"[А-Яа-яЁё]", query) else "en-US")
     qparams = {"q": query, "format": "json", "language": language}
     if intent == "news":
-        qparams["categories"] = "general,news"  # bing/ddg/google news, wikinews + general
+        qparams["engines"] = SEARX_NEWS_ENGINES
     else:
-        qparams["engines"] = SEARX_EXTRA_ENGINES  # general (bing/brave/ddg/ddg web/yandex/mwmbl/wiby) + it
+        qparams["engines"] = SEARX_EXTRA_ENGINES  # general (bing/brave/ddg/yandex/mwmbl/wiby) + it
     params = urllib.parse.urlencode(qparams)
     req = urllib.request.Request(base + "/search?" + params,
                                  headers={"User-Agent": UA, "Accept": "application/json"})
@@ -938,7 +968,8 @@ def rustxng_url() -> str:
 
 
 def _rustxng_params(query: str, limit: int, lang: str = "") -> dict:
-    """Параметры RustXNG: staged, timeout_limit 3.0, язык запроса, max_results ≤30."""
+    """Параметры RustXNG: staged, timeout_limit 3.0, язык запроса, max_results ≤30;
+    env: METASEARCH_RUSTXNG_ENGINES (список движков + strict_engines=1), METASEARCH_RUSTXNG_EXPLAIN=1."""
     cap = max(5, min(int(limit), 30))
     l = (lang or "").strip().lower()
     if l:
@@ -947,8 +978,16 @@ def _rustxng_params(query: str, limit: int, lang: str = "") -> dict:
         l = "ru"
     else:
         l = "en"
-    return {"q": query, "format": "json", "max_results": cap, "language": l,
-            "strategy": "staged", "timeout_limit": 3.0}
+    p = {"q": query, "format": "json", "max_results": cap, "language": l,
+         "strategy": "staged", "timeout_limit": 3.0}
+    engs = [e.strip() for e in (os.environ.get("METASEARCH_RUSTXNG_ENGINES") or "").split(",") if e.strip()]
+    if engs:
+        p["engines"] = ",".join(engs)
+        if (os.environ.get("METASEARCH_RUSTXNG_STRICT") or "1").strip().lower() not in ("0", "false", "no", "off"):
+            p["strict_engines"] = 1
+    if (os.environ.get("METASEARCH_RUSTXNG_EXPLAIN") or "").strip().lower() in ("1", "true", "yes", "on"):
+        p["explain"] = 1
+    return p
 
 
 def fetch_rustxng(query: str, timeout: float, limit: int, lang: str = "") -> list[dict]:
@@ -1152,11 +1191,22 @@ def fetch_hn(query: str, timeout: float, limit: int, days: int = 0) -> list[dict
     return out
 
 
+WIKI_WHAT_ALLOWED = ("text", "title", "nearmatch")
+WIKI_SORT_ALLOWED = ("relevance", "last_edit", "create_timestamp", "incoming_links", "title_natural")
+
+
 def fetch_wikipedia(query: str, timeout: float, limit: int) -> list[dict]:
-    """MediaWiki API (Википедия): list=search, namespace 0, snippet+timestamp."""
+    """MediaWiki API (Википедия): list=search, namespace 0, snippet+timestamp; srwhat/srsort из env."""
     lang = "ru" if re.search(r"[А-Яа-яЁё]", query or "") else "en"
+    srwhat = (os.environ.get("METASEARCH_WIKI_WHAT") or "text").strip().lower()
+    if srwhat not in WIKI_WHAT_ALLOWED:
+        srwhat = "text"
+    srsort = (os.environ.get("METASEARCH_WIKI_SORT") or "relevance").strip().lower()
+    if srsort not in WIKI_SORT_ALLOWED:
+        srsort = "relevance"
     params = urllib.parse.urlencode({
         "action": "query", "list": "search", "srsearch": query, "srnamespace": "0",
+        "srwhat": srwhat, "srsort": srsort,
         "srlimit": max(3, min(int(limit), 10)), "srprop": "snippet|timestamp|wordcount|size",
         "srinfo": "totalhits", "format": "json", "utf8": "1",
     })
@@ -2631,7 +2681,26 @@ def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     p = argparse.ArgumentParser(
         prog="metasearch",
-        description="Единый метапоиск по интернету: web (Tavily/DDG/Bing), SearXNG, GitHub, HF, HN; журнал полезности ссылок.",
+        description="Единый метапоиск по интернету: web (Tavily/DDG/Bing/Firecrawl/Mwmbl/BingNews), SearXNG, RustXNG, "
+                    "GitHub, HF, HN, Wikipedia, StackExchange; журнал полезности ссылок.",
+        epilog=(
+            "Операторы запроса: site: -site: filetype: intitle: inurl: after: before: date:> lang:; "
+            "bangs: !gh !hf !hn !sx !ddg !bing !tx !rx !wiki !so !w.\n"
+            "Переменные окружения:\n"
+            "  METASEARCH_TAVILY_DEPTH=basic|fast|ultra-fast|advanced; METASEARCH_TAVILY_EXCLUDE=домены (через запятую)\n"
+            "  METASEARCH_FIRECRAWL_CATEGORIES=research,pdf,developer,gov; METASEARCH_FIRECRAWL_EXCLUDE=домены\n"
+            "  METASEARCH_RUSTXNG_ENGINES=mwmbl,wikipedia,github (+ METASEARCH_RUSTXNG_STRICT=0 снять strict_engines); "
+            "METASEARCH_RUSTXNG_EXPLAIN=1 — score_breakdown в ответе\n"
+            "  METASEARCH_WIKI_WHAT=text|title|nearmatch; METASEARCH_WIKI_SORT="
+            "relevance|last_edit|create_timestamp|incoming_links|title_natural\n"
+            "  METASEARCH_SCRAPE_INCLUDE_TAGS=article,main; METASEARCH_SCRAPE_EXCLUDE_TAGS=nav,footer "
+            "(Firecrawl /v2/scrape для --fetch-text)\n"
+            "Особенности движков: DDG — POST html.duckduckgo.com; Bing RSS не понимает операторов (чистим их); "
+            "BingNews RSS — без чистки, setlang=ru; Yandex идёт через SearXNG (language ru-RU/en-US); "
+            "Tavily — только через VPN-прокси 127.0.0.1:7890; Wikipedia понимает операторы CirrusSearch "
+            "(intitle:, incategory:, insource:, hastemplate:, morelike:)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("query", nargs="*", help="поисковый запрос (или текст запроса при --mark)")
     p.add_argument("-s", "--source", default=None,

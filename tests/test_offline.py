@@ -824,6 +824,8 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(it["date"], "2026-12-20")
         self.assertEqual(it["url"], "https://en.wikipedia.org/wiki/SearXNG")
         self.assertIn("list=search", rec[0].full_url)
+        self.assertIn("srwhat=text", rec[0].full_url)
+        self.assertIn("srsort=relevance", rec[0].full_url)
 
     def test_stackexchange_gzip_parse(self):
         import gzip as _gzip
@@ -1166,7 +1168,10 @@ class TestHelpers(unittest.TestCase):
                 else:
                     os.environ[k] = v
         self.assertEqual(len(items), 1)
-        self.assertIn("categories=general%2Cnews", rec[0].full_url)
+        self.assertIn("engines=", rec[0].full_url)
+        self.assertIn("bing+news", rec[0].full_url)
+        self.assertIn("google+news", rec[0].full_url)
+        self.assertNotIn("categories=", rec[0].full_url)
         self.assertNotIn("categories=", rec[1].full_url)
         self.assertIn("engines=", rec[1].full_url)
         self.assertIn("yandex", rec[1].full_url)
@@ -1391,6 +1396,148 @@ class TestHelpers(unittest.TestCase):
         self.assertIn("filter=text-to-speech", u1)
         self.assertIn("sort=downloads", u1)
         self.assertIn("sort=trendingScore", u2)
+
+    # ---------- шаг 10 (v0.8.5): Firecrawl env, RustXNG env, Wikipedia env, news engines ----------
+
+    def test_firecrawl_env_categories_and_exclude(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        old_env = os.environ.copy()
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        payload = _json.dumps({"success": True, "data": {"web": [
+            {"url": "https://w.example/1", "title": "Web", "description": "d"}]}}).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            os.environ["METASEARCH_FIRECRAWL_CATEGORIES"] = "research, pdf, badcat, gov"
+            os.environ["METASEARCH_FIRECRAWL_EXCLUDE"] = "spam.example, junk.example"
+            ms.fetch_firecrawl("test", timeout=2, limit=5)
+            body = _json.loads(rec[0].data.decode("utf-8"))
+            self.assertEqual(body["categories"], ["research", "pdf", "gov"])
+            self.assertEqual(body["excludeDomains"], ["spam.example", "junk.example"])
+            # без env — полей нет
+            os.environ.pop("METASEARCH_FIRECRAWL_CATEGORIES", None)
+            os.environ.pop("METASEARCH_FIRECRAWL_EXCLUDE", None)
+            ms.fetch_firecrawl("test", timeout=2, limit=5)
+            body2 = _json.loads(rec[1].data.decode("utf-8"))
+            self.assertNotIn("categories", body2)
+            self.assertNotIn("excludeDomains", body2)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+            for k in list(os.environ):
+                if k not in old_env:
+                    os.environ.pop(k, None)
+            os.environ.update(old_env)
+
+    def test_rustxng_env_engines_strict_explain(self):
+        old_env = os.environ.copy()
+        try:
+            for k in ("METASEARCH_RUSTXNG_ENGINES", "METASEARCH_RUSTXNG_STRICT", "METASEARCH_RUSTXNG_EXPLAIN"):
+                os.environ.pop(k, None)
+            p = ms._rustxng_params("search engine", 8)
+            self.assertNotIn("engines", p)
+            self.assertNotIn("strict_engines", p)
+            self.assertNotIn("explain", p)
+            os.environ["METASEARCH_RUSTXNG_ENGINES"] = "mwmbl, wikipedia"
+            p2 = ms._rustxng_params("search engine", 8)
+            self.assertEqual(p2["engines"], "mwmbl,wikipedia")
+            self.assertEqual(p2["strict_engines"], 1)
+            os.environ["METASEARCH_RUSTXNG_STRICT"] = "0"
+            p3 = ms._rustxng_params("search engine", 8)
+            self.assertNotIn("strict_engines", p3)
+            os.environ["METASEARCH_RUSTXNG_EXPLAIN"] = "1"
+            p4 = ms._rustxng_params("search engine", 8)
+            self.assertEqual(p4["explain"], 1)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    def test_wikipedia_env_srwhat_srsort_and_scrape_tags(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        old_env = os.environ.copy()
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        ms.NO_PROXY_OPENER = FakeOpener(_json.dumps({"query": {"search": []}}).encode("utf-8"), rec)
+        try:
+            os.environ["METASEARCH_WIKI_WHAT"] = "title"
+            os.environ["METASEARCH_WIKI_SORT"] = "last_edit"
+            ms.fetch_wikipedia("SearXNG", 2, 5)
+            self.assertIn("srwhat=title", rec[0].full_url)
+            self.assertIn("srsort=last_edit", rec[0].full_url)
+            os.environ["METASEARCH_WIKI_WHAT"] = "bogus"
+            os.environ["METASEARCH_WIKI_SORT"] = "bogus"
+            ms.fetch_wikipedia("SearXNG", 2, 5)
+            self.assertIn("srwhat=text", rec[1].full_url)
+            self.assertIn("srsort=relevance", rec[1].full_url)
+            # scrape: includeTags/excludeTags из env
+            os.environ["METASEARCH_SCRAPE_INCLUDE_TAGS"] = "article, main"
+            os.environ["METASEARCH_SCRAPE_EXCLUDE_TAGS"] = "nav,footer"
+            ms.NO_PROXY_OPENER = FakeOpener(
+                _json.dumps({"data": {"markdown": "text body"}}).encode("utf-8"), rec)
+            import tempfile
+            tmp_cache = os.path.join(tempfile.gettempdir(), "metasearch_test_page_cache.json")
+            os.environ["METASEARCH_PAGE_CACHE"] = tmp_cache
+            try:
+                ms.fetch_page_text("https://example.org/tags-test", timeout=2)
+            finally:
+                try:
+                    os.remove(tmp_cache)
+                except OSError:
+                    pass
+            body = _json.loads(rec[2].data.decode("utf-8"))
+            self.assertEqual(body["includeTags"], ["article", "main"])
+            self.assertEqual(body["excludeTags"], ["nav", "footer"])
+        finally:
+            ms.NO_PROXY_OPENER = orig
+            for k in list(os.environ):
+                if k not in old_env:
+                    os.environ.pop(k, None)
+            os.environ.update(old_env)
 
 
 if __name__ == "__main__":
