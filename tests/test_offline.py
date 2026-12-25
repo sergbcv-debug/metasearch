@@ -16,11 +16,15 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(a, "https://example.com/page?a=1&b=2")
 
     def test_parse_sources(self):
-        self.assertEqual(ms.parse_sources("web"), ["tavily", "ddg", "bing"])
+        self.assertEqual(ms.parse_sources("web"),
+                         ["tavily", "ddg", "bing", "firecrawl", "mwmbl", "bingnews"])
         self.assertEqual(ms.parse_sources("searx"), ["searx"])
         self.assertEqual(ms.parse_sources("github,hf,hn"), ["github", "hf", "hn"])
         self.assertEqual(ms.parse_sources("rustxng"), ["rustxng"])
         self.assertIn("rustxng", ms.ENGINE_FETCH)
+        for e in ("firecrawl", "mwmbl", "bingnews"):
+            self.assertIn(e, ms.ENGINE_FETCH)
+        self.assertEqual(ms.parse_sources("firecrawl,mwmbl,bingnews"), ["firecrawl", "mwmbl", "bingnews"])
         self.assertEqual(ms.parse_sources("tavily,ddg"), ["tavily", "ddg"])
         with self.assertRaises(ValueError):
             ms.parse_sources("nosuch")
@@ -67,7 +71,12 @@ class TestHelpers(unittest.TestCase):
         top = res[0]
         self.assertEqual(top["engines"], ["tavily", "ddg"])
         self.assertEqual(top["source"], "tavily+ddg")
-        self.assertAlmostEqual(top["score"], round(2 / 61, 5), places=5)
+        # взвешенный RRF по кластерам: tavily 1.2 + bing_cluster (ddg) 1.0; консенсус n=2: ×1.25
+        exp_rrf = (ms.SOURCE_WEIGHTS["tavily"] + ms.SOURCE_WEIGHTS["bing_cluster"]) / 61.0
+        self.assertAlmostEqual(top["score_rrf"], round(exp_rrf, 5), places=5)
+        self.assertAlmostEqual(top["score"], round(exp_rrf * 1.25, 5), places=5)
+        self.assertEqual(top["consensus"], 2)
+        self.assertEqual(sorted(top["cluster_names"]), ["bing_cluster", "tavily"])
         self.assertEqual(top["date"], "2026-12-20")
 
     def test_apply_topic_filters_irrelevant_web(self):
@@ -230,6 +239,755 @@ class TestHelpers(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+    # ---------- шаг 1 механики (25.12.2026): кластеры, веса, кулдауны, дедуп, кап, explain ----------
+
+    def test_cluster_ddg_bing_single_vote(self):
+        items = [
+            ms.make_item("ddg", 1, "Page X", "https://example.com/x", "s1"),
+            ms.make_item("bing", 2, "Page X", "https://example.com/x", "s2"),
+        ]
+        res = ms.merge_results(items)
+        self.assertEqual(len(res), 1)
+        r = res[0]
+        self.assertEqual(r["engines"], ["ddg", "bing"])
+        self.assertEqual(r["cluster_names"], ["bing_cluster"])
+        self.assertEqual(r["clusters"], {"bing_cluster": 1})  # лучший ранг кластера
+        self.assertEqual(r["consensus"], 1)
+        self.assertAlmostEqual(r["score"], round(1.0 / 61.0, 5), places=5)
+
+    def test_weighted_rrf_consensus(self):
+        items = [
+            ms.make_item("searx", 1, "Page Y", "https://example.com/y", "s1"),
+            ms.make_item("github", 1, "Page Y", "https://example.com/y", "s2"),
+        ]
+        r = ms.merge_results(items)[0]
+        exp_rrf = (ms.SOURCE_WEIGHTS["searx"] + ms.SOURCE_WEIGHTS["github"]) / 61.0
+        self.assertEqual(r["consensus"], 2)
+        self.assertAlmostEqual(r["score_rrf"], round(exp_rrf, 5), places=5)
+        self.assertAlmostEqual(r["consensus_mult"], 1.25, places=4)
+        self.assertAlmostEqual(r["score"], round(exp_rrf * 1.25, 5), places=5)
+
+    def test_near_duplicate_titles_merged(self):
+        t = "Open source metasearch engine guide"
+        items = [
+            ms.make_item("searx", 1, t, "https://example.com/a", "s"),
+            ms.make_item("searx", 2, t, "https://example.com/b", "s"),
+            ms.make_item("searx", 3, "Another completely different topic", "https://example.com/c", "s"),
+        ]
+        res = ms.merge_results(items)
+        self.assertEqual(len(res), 2)
+        top = res[0]
+        self.assertEqual(top["url"], "https://example.com/a")
+        self.assertIn("https://example.com/b", top["merged_urls"])
+        self.assertGreaterEqual(ms.title_dice(t, t), ms.NEAR_DUP_DICE)
+
+    def test_canonical_amp_mobile(self):
+        self.assertEqual(ms.canonical_url("https://m.example.com/post/amp/?utm_source=x"),
+                         ms.canonical_url("https://example.com/post/"))
+        self.assertEqual(ms.canonical_url("http://example.com:80/a/?amp=1#frag"),
+                         ms.canonical_url("https://example.com/a"))
+
+    def test_diversity_cap(self):
+        res = [{"url": "https://same.example/%d" % i, "engines": ["searx"]} for i in range(5)]
+        res.append({"url": "https://github.com/a/b", "engines": ["github"]})
+        out = ms.diversity_cap(res, 3)
+        self.assertEqual(len(out), 6)
+        self.assertEqual([r["url"] for r in out[:3]],
+                         ["https://same.example/0", "https://same.example/1", "https://same.example/2"])
+        self.assertIn("https://github.com/a/b", [r["url"] for r in out[:4]])
+        self.assertTrue(out[4].get("diversity_moved"))
+        self.assertEqual(ms.diversity_cap(res, 0), res)
+
+    def test_cooldown_classes_and_state(self):
+        self.assertEqual(ms.error_class("Tavily HTTP 429"), "rate_limit")
+        self.assertEqual(ms.error_class("DDG не отдал выдачу (антибот/202)"), "blocked")
+        self.assertEqual(ms.error_class("капча Select all squares"), "captcha")
+        self.assertEqual(ms.error_class("таймаут"), "timeout")
+        self.assertEqual(ms.error_class("прокси 7890 закрыт"), "network")
+        st = {"engines": {}}
+        e1 = ms.record_engine_error(st, "ddg", "DDG не отдал выдачу (антибот/202)", now=1000)
+        self.assertEqual(e1["class"], "blocked")
+        self.assertEqual(e1["cooldown_until"], 1000 + 3600)
+        self.assertEqual(ms.cooldown_remaining(st, "ddg", now=1000), 3600)
+        self.assertEqual(ms.cooldown_remaining(st, "ddg", now=4600), 0)
+        ms.record_engine_error(st, "bing", "Tavily HTTP 429", now=1000)
+        e2 = ms.record_engine_error(st, "bing", "Tavily HTTP 429", now=1000)
+        self.assertEqual(e2["failures"], 2)
+        self.assertEqual(e2["cooldown_until"], 1000 + 7200)  # backoff ×2
+        ms.record_engine_ok(st, "ddg", now=2000)
+        self.assertEqual(ms.cooldown_remaining(st, "ddg", now=2000), 0)
+        self.assertEqual(st["engines"]["ddg"]["failures"], 0)
+
+    def test_search_skips_cooled_down_engine(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "state.json")
+            st = {"engines": {}}
+            ms.record_engine_error(st, "ddg", "DDG не отдал выдачу (антибот/202)")
+            ms.save_source_state(st, p)
+            old = os.environ.get("METASEARCH_STATE_PATH")
+            os.environ["METASEARCH_STATE_PATH"] = p
+            try:
+                rep = ms.search("test", sources="ddg", topic="any", timeout=1.0, cooldown=True)
+            finally:
+                if old is None:
+                    os.environ.pop("METASEARCH_STATE_PATH", None)
+                else:
+                    os.environ["METASEARCH_STATE_PATH"] = old
+            self.assertEqual(rep["count"], 0)
+            self.assertTrue(rep["engines"]["ddg"].get("skipped"))
+            self.assertEqual(rep["unresponsive"][0]["engine"], "ddg")
+            self.assertTrue(rep["unresponsive"][0]["skipped"])
+            self.assertEqual(rep["unresponsive"][0]["error_class"], "blocked")
+
+    def test_search_explain_and_merged_fields(self):
+        orig = ms.ENGINE_FETCH["ddg"]
+        ms.ENGINE_FETCH["ddg"] = lambda q, t, l: [
+            ms.make_item("ddg", 1, "Open source search engine", "https://example.com/a",
+                         "search engine for sites"),
+            ms.make_item("bing", 2, "Open source search engine", "https://example.com/a",
+                         "search engine for sites"),
+        ]
+        try:
+            rep = ms.search("open source search engine", sources="ddg", topic="any",
+                            timeout=1.0, cooldown=False, explain=True)
+        finally:
+            ms.ENGINE_FETCH["ddg"] = orig
+        self.assertEqual(rep["count"], 1)
+        r = rep["results"][0]
+        self.assertIn("breakdown", r)
+        for key in ("rrf", "consensus", "consensus_mult", "topic_mult", "final"):
+            self.assertIn(key, r["breakdown"])
+        self.assertEqual(r["engines"], ["ddg", "bing"])
+        self.assertEqual(r["breakdown"]["consensus"], 1)
+        self.assertTrue(rep["explain"])
+        self.assertEqual(rep["unresponsive"], [])
+
+
+    # ---------- шаг 2: DSL операторов, intent, свежесть, пассажи, фичед-ответ, bangs ----------
+
+    def test_parse_query_dsl_and_filters(self):
+        clean, f = ms.parse_query_dsl(
+            "searxng site:github.com -site:gist.github.com filetype:md intitle:searx after:2026-01-01")
+        self.assertEqual(clean, "searxng")
+        self.assertEqual(f["site"], ["github.com"])
+        self.assertEqual(f["exclude_site"], ["gist.github.com"])
+        self.assertEqual(f["filetype"], ["md"])
+        self.assertEqual(f["intitle"], ["searx"])
+        self.assertEqual(f["after"], "2026-01-01")
+        self.assertTrue(ms.filters_active(f))
+        clean2, f2 = ms.parse_query_dsl('"local llm" guide')
+        self.assertEqual(clean2, '"local llm" guide')
+        self.assertFalse(ms.filters_active(f2))
+        clean3, f3 = ms.parse_query_dsl("date:>20260101 searx")
+        self.assertEqual(clean3, "searx")
+        self.assertEqual(f3["after"], "2026-01-01")
+
+    def test_apply_dsl_filters(self):
+        fs = ms.parse_query_dsl("site:github.com filetype:md intitle:searx after:2026-01-01")[1]
+        results = [
+            ms.make_item("searx", 1, "SearXNG guide", "https://github.com/searxng/searxng/README.md", "x", "2026-12-20"),
+            ms.make_item("searx", 2, "SearXNG old", "https://github.com/a/b/README.md", "x", "2025-01-01"),
+            ms.make_item("searx", 3, "SearXNG other", "https://example.org/x.md", "x", "2026-12-20"),
+            ms.make_item("searx", 4, "SearXNG no date", "https://github.com/c/d/README.md", "x"),
+        ]
+        kept, dropped = ms.apply_dsl_filters(results, fs)
+        self.assertEqual(sorted(r["url"] for r in kept),
+                         ["https://github.com/c/d/README.md",
+                          "https://github.com/searxng/searxng/README.md"])
+        self.assertEqual(dropped, 2)
+
+    def test_bangs_in_search(self):
+        orig = ms.ENGINE_FETCH["github"]
+        seen = {}
+
+        def fake(q, t, l):
+            seen["q"] = q
+            return [ms.make_item("github", 1, "searxng/searxng", "https://github.com/searxng/searxng",
+                                 "repo", "2026-12-20")]
+
+        ms.ENGINE_FETCH["github"] = fake
+        try:
+            rep = ms.search("!gh searxng", topic="any", timeout=1.0, cooldown=False)
+        finally:
+            ms.ENGINE_FETCH["github"] = orig
+        self.assertEqual(rep["bang"], "github")
+        self.assertEqual(rep["query"], "searxng")
+        self.assertEqual(seen["q"], "searxng")
+        self.assertEqual(list(rep["engines"].keys()), ["github"])
+        self.assertEqual(rep["count"], 1)
+        self.assertEqual(ms.parse_bang("!nosuch x"), (None, "!nosuch x"))
+
+    def test_detect_intent_and_freshness(self):
+        self.assertEqual(ms.detect_intent("что такое SearXNG?")["primary"], "question")
+        self.assertEqual(ms.detect_intent("новости ИИ за неделю")["primary"], "news")
+        self.assertEqual(ms.detect_intent("A или B сравнение")["primary"], "comparison")
+        self.assertEqual(ms.detect_intent("кафе рядом")["primary"], "local")
+        self.assertEqual(ms.detect_intent("qwen gguf")["primary"], "general")
+        from datetime import date
+        today = date(2026, 12, 25)
+        res = [
+            {"title": "Old", "url": "https://e.org/old", "engines": ["searx"], "date": "2026-12-01", "score": 0.1},
+            {"title": "New", "url": "https://e.org/new", "engines": ["searx"], "date": "2026-12-24", "score": 0.1},
+        ]
+        out = ms.freshness_boost(res, today=today)
+        self.assertEqual(out[0]["title"], "New")
+        self.assertAlmostEqual(out[0]["freshness_multiplier"], 1.25, places=4)
+        self.assertAlmostEqual(out[0]["score"], 0.125, places=5)
+        self.assertNotIn("freshness_multiplier", out[1])
+        self.assertAlmostEqual(out[1]["score"], 0.1, places=5)
+
+    def test_pick_passage(self):
+        txt = "Дом и семья. Здесь описано сравнение реранкеров для поиска. Третье предложение о погоде."
+        p = ms.pick_passage(txt, "реранкер поиска")
+        self.assertIn("реранкеров", p)
+        self.assertNotIn("погоде", p)
+        self.assertEqual(ms.pick_passage("Просто текст", ""), "Просто текст")
+        cleaned = ms._clean_markdown("## Title\n\n[link](https://example.com/x) and **bold**")
+        self.assertIn("link", cleaned)
+        self.assertNotIn("https://example.com/x", cleaned)
+        self.assertNotIn("**", cleaned)
+
+    def test_build_featured_answer(self):
+        res = [
+            {"url": "https://a", "snippet": "SearXNG is a free metasearch engine for sites. Second sentence."},
+            {"url": "https://b", "snippet": "SearXNG is a free metasearch engine for local queries."},
+        ]
+        fa = ms.build_featured_answer(res, "что такое SearXNG metasearch?")
+        self.assertEqual(fa["confidence"], "consensus")
+        self.assertEqual(len(fa["sources"]), 2)
+        self.assertIn("SearXNG", fa["text"])
+        one = ms.build_featured_answer(res[:1], "что такое SearXNG metasearch?")
+        self.assertEqual(one["confidence"], "single")
+        self.assertIsNone(ms.build_featured_answer([{"url": "https://a", "snippet": "ничего"}],
+                                                   "searxng metasearch"))
+
+    def test_search_step2_question_dsl_featured(self):
+        from datetime import date, timedelta
+        orig = ms.ENGINE_FETCH["searx"]
+        today = date.today().isoformat()
+        fresh = (date.today() - timedelta(days=1)).isoformat()
+
+        def fake(q, t, l):
+            return [
+                ms.make_item("searx", 1, "SearXNG overview", "https://docs.example.com/a",
+                             "SearXNG is a free metasearch engine for sites. Other info.", fresh),
+                ms.make_item("searx", 2, "SearXNG guide", "https://docs.example.com/b",
+                             "SearXNG is a free metasearch engine for local queries.", fresh),
+                ms.make_item("searx", 3, "SearXNG other", "https://other.example.org/c",
+                             "SearXNG is a free metasearch engine.", fresh),
+            ]
+
+        ms.ENGINE_FETCH["searx"] = fake
+        try:
+            rep = ms.search("что такое SearXNG metasearch site:docs.example.com", sources="searx",
+                            topic="any", timeout=1.0, cooldown=False)
+        finally:
+            ms.ENGINE_FETCH["searx"] = orig
+        self.assertEqual(rep["query"], "что такое SearXNG metasearch")
+        self.assertEqual(rep["filters"]["site"], ["docs.example.com"])
+        self.assertEqual(rep["dsl_filtered_out"], 1)
+        self.assertEqual(rep["intent"]["primary"], "question")
+        self.assertEqual(rep["count"], 2)
+        fa = rep["featured_answer"]
+        self.assertIsNotNone(fa)
+        self.assertEqual(fa["confidence"], "consensus")
+        self.assertEqual(len(fa["sources"]), 2)
+        self.assertTrue(any(r.get("snippet_passage") for r in rep["results"]))
+
+    def test_search_step2_news_freshness(self):
+        from datetime import date, timedelta
+        orig = ms.ENGINE_FETCH["searx"]
+        fresh = (date.today() - timedelta(days=1)).isoformat()
+        old = (date.today() - timedelta(days=40)).isoformat()
+
+        def fake(q, t, l):
+            return [
+                ms.make_item("searx", 1, "Old SearXNG news", "https://e.org/old", "старая новость", old),
+                ms.make_item("searx", 2, "Fresh SearXNG release", "https://e.org/new", "свежая новость", fresh),
+            ]
+
+        ms.ENGINE_FETCH["searx"] = fake
+        try:
+            rep = ms.search("новости SearXNG", sources="searx", topic="any", timeout=1.0, cooldown=False)
+        finally:
+            ms.ENGINE_FETCH["searx"] = orig
+        self.assertEqual(rep["intent"]["primary"], "news")
+        self.assertEqual(rep["results"][0]["url"], "https://e.org/new")
+        self.assertAlmostEqual(rep["results"][0]["freshness_multiplier"], 1.25, places=4)
+        self.assertNotIn("freshness_multiplier", rep["results"][1])
+
+
+    # ---------- шаг 3: новые бесплатные источники (Firecrawl, Mwmbl, Bing News RSS) ----------
+
+    def test_fetch_firecrawl_with_key(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        old_env = os.environ.get("FIRECRAWL_API_KEY")
+        rec = []
+        payload = _json.dumps({"success": True, "data": {"web": [
+            {"url": "https://a.example/x", "title": "A", "description": "desc",
+             "publishedDate": "2026-12-20"},
+            {"url": "https://b.example/y", "title": "B", "description": "d2"}]}}).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        os.environ["FIRECRAWL_API_KEY"] = "fc-test"
+        try:
+            items = ms.fetch_firecrawl("searxng", timeout=2, limit=5)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+            if old_env is None:
+                os.environ.pop("FIRECRAWL_API_KEY", None)
+            else:
+                os.environ["FIRECRAWL_API_KEY"] = old_env
+        self.assertEqual([x["engine"] for x in items], ["firecrawl", "firecrawl"])
+        self.assertEqual(items[0]["url"], "https://a.example/x")
+        self.assertEqual(items[0]["date"], "2026-12-20")
+        req = rec[0]
+        self.assertEqual(req.full_url, "https://api.firecrawl.dev/v2/search")
+        self.assertEqual(req.get_header("Authorization"), "Bearer fc-test")
+        body = _json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["query"], "searxng")
+
+    def test_fetch_mwmbl_segments(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        payload = _json.dumps([{
+            "url": "https://b.example/", "source": "mwmbl",
+            "title": [{"value": "Hello ", "is_bold": False}, {"value": "world", "is_bold": True}],
+            "extract": [{"value": "Extract text", "is_bold": False}],
+        }]).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            items = ms.fetch_mwmbl("hello", timeout=2, limit=5)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["engine"], "mwmbl")
+        self.assertEqual(items[0]["title"], "Hello world")
+        self.assertEqual(items[0]["snippet"], "Extract text")
+        self.assertIn("mwmbl.org/api/v1/search/?s=hello", rec[0].full_url)
+
+    def test_fetch_bingnews_target_url(self):
+        xml = ('<?xml version="1.0"?><rss><channel><item>'
+               '<title>News &amp; AI</title>'
+               '<link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;'
+               'url=https%3A%2F%2Fnews.example%2Fstory&amp;c=1</link>'
+               '<description>desc</description>'
+               '<pubDate>Thu, 25 Dec 2026 10:00:00 GMT</pubDate>'
+               '</item></channel></rss>')
+        orig = ms.http_get_text
+        seen = {}
+        ms.http_get_text = lambda url, timeout=12.0, headers=None, opener=None: (seen.setdefault("url", url), xml)[1]
+        try:
+            items = ms.fetch_bingnews("ии", timeout=2, limit=5)
+        finally:
+            ms.http_get_text = orig
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["engine"], "bingnews")
+        self.assertEqual(items[0]["url"], "https://news.example/story")
+        self.assertEqual(items[0]["title"], "News & AI")
+        self.assertEqual(items[0]["date"], "2026-12-25")
+        self.assertIn("bing.com/news/search?q=", seen["url"])
+
+    def test_bingnews_same_cluster_as_bing(self):
+        items = [
+            ms.make_item("bing", 1, "Page Z", "https://example.com/z", "s"),
+            ms.make_item("bingnews", 2, "Page Z", "https://example.com/z", "s"),
+        ]
+        r = ms.merge_results(items)[0]
+        self.assertEqual(r["engines"], ["bing", "bingnews"])
+        self.assertEqual(r["cluster_names"], ["bing_cluster"])
+        self.assertEqual(r["consensus"], 1)
+
+
+    # ---------- шаг 4: правки существующих источников + MediaWiki/StackExchange ----------
+
+    def test_tavily_payload_and_usage_log(self):
+        import json
+        import tempfile
+        p = ms._tavily_payload("local llm gguf", 8, 7)
+        self.assertTrue(p["include_usage"])
+        self.assertEqual(p["time_range"], "week")
+        self.assertEqual(p["search_depth"], "basic")
+        self.assertNotIn("topic", p)
+        p2 = ms._tavily_payload("новости ИИ за неделю", 8, 0)
+        self.assertEqual(p2["topic"], "news")
+        self.assertNotIn("time_range", p2)
+        self.assertEqual(ms._days_to_tavily_range(1), "day")
+        self.assertEqual(ms._days_to_tavily_range(40), "year")
+        ex = ms._tavily_extract_payload(["u%d" % i for i in range(8)], "q")
+        self.assertEqual(len(ex["urls"]), 5)
+        self.assertEqual(ex["query"], "q")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "tavily_usage.jsonl")
+            old = os.environ.get("METASEARCH_TAVILY_USAGE_LOG")
+            os.environ["METASEARCH_TAVILY_USAGE_LOG"] = path
+            try:
+                ms._log_tavily_usage("q", {"usage": {"credits": 1}})
+            finally:
+                if old is None:
+                    os.environ.pop("METASEARCH_TAVILY_USAGE_LOG", None)
+                else:
+                    os.environ["METASEARCH_TAVILY_USAGE_LOG"] = old
+            lines = open(path, encoding="utf-8").read().strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0])["credits"], 1)
+
+    def test_ddg_params(self):
+        p = ms._ddg_params("поисковый движок", 7)
+        self.assertEqual(p["kl"], "ru-ru")
+        self.assertEqual(p["kp"], "-1")
+        self.assertEqual(p["df"], "w")
+        p_long = ms._ddg_params("я " * 400, 7)
+        self.assertEqual(len(p_long["q"]), 499)  # длинный запрос обрезается
+        p2 = ms._ddg_params("search engine")
+        self.assertEqual(p2["kl"], "wt-wt")
+        self.assertNotIn("df", p2)
+        self.assertEqual(ms._days_to_ddg_df(1), "d")
+        self.assertEqual(ms._days_to_ddg_df(40), "y")
+
+    def test_rss_clean_query(self):
+        q = ms._rss_clean_query('site:example.com "local llm" guide filetype:pdf')
+        self.assertNotIn("site:", q)
+        self.assertNotIn("filetype:", q)
+        self.assertNotIn('"', q)
+        self.assertIn("local llm", q)
+        self.assertIn("guide", q)
+
+    def test_github_qualifiers(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        payload = _json.dumps({"items": [{
+            "full_name": "a/b", "html_url": "https://github.com/a/b", "description": "d",
+            "stargazers_count": 123, "language": "Python",
+            "pushed_at": "2026-12-20T10:00:00Z"}]}).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            items = ms.fetch_github("searxng", 2, 5, days=7)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["engine"], "github")
+        from urllib.parse import unquote
+        url = unquote(rec[0].full_url)
+        self.assertIn("stars:>10", url)
+        self.assertIn("archived:false", url)
+        self.assertIn("pushed:>", url)
+
+    def test_hn_url_params(self):
+        import time as _time
+        now = 1766700000
+        from urllib.parse import unquote
+        u = unquote(ms._hn_url("searxng", 8, days=7, now=now))
+        self.assertIn("/search_by_date?", u)
+        self.assertIn("tags=story", u)
+        self.assertIn("created_at_i>%d" % (now - 7 * 86400), u)
+        self.assertIn("points>%d" % ms.HN_MIN_POINTS_DEFAULT, u)
+        u2 = ms._hn_url("searxng", 8, days=0, now=now)
+        self.assertIn("/search?", u2)
+        self.assertNotIn("created_at_i", u2)
+
+    def test_wikipedia_parse(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        payload = _json.dumps({"query": {"search": [{
+            "title": "SearXNG",
+            "snippet": '<span class="searchmatch">SearXNG</span> is a free metasearch engine',
+            "timestamp": "2026-12-20T10:00:00Z"}]}}).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            items = ms.fetch_wikipedia("SearXNG", 2, 5)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual(it["engine"], "wikipedia")
+        self.assertEqual(it["title"], "SearXNG")
+        self.assertIn("SearXNG is a free metasearch engine", it["snippet"])
+        self.assertEqual(it["date"], "2026-12-20")
+        self.assertEqual(it["url"], "https://en.wikipedia.org/wiki/SearXNG")
+        self.assertIn("list=search", rec[0].full_url)
+
+    def test_stackexchange_gzip_parse(self):
+        import gzip as _gzip
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+                self.headers = {"Content-Encoding": "gzip"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        raw = _json.dumps({"items": [{
+            "title": "How to self-host SearXNG?",
+            "link": "https://stackoverflow.com/questions/1",
+            "body": "<p>Use docker compose for <b>SearXNG</b></p>",
+            "creation_date": 1766700000}]}).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(_gzip.compress(raw), rec)
+        try:
+            items = ms.fetch_stackexchange("searxng docker", 2, 5)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual(it["engine"], "stackexchange")
+        self.assertEqual(it["title"], "How to self-host SearXNG?")
+        self.assertIn("SearXNG", it["snippet"])
+        self.assertTrue(it["date"].startswith("2025-") or it["date"].startswith("2026-"))
+        self.assertIn("filter=withbody", rec[0].full_url)
+        self.assertIn("site=stackoverflow", rec[0].full_url)
+
+
+    # ---------- шаг 5: кэш страниц с TTL, fetch-text, DSL lang: ----------
+
+    def test_page_cache_ttl_and_stats(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "page_cache.json")
+            ms.cache_put_page("https://Example.com/page/?utm_source=x", "# Title\n\nText", source="firecrawl",
+                              path=p, now=1000)
+            self.assertEqual(ms.cache_get_page("https://example.com/page", ttl=100, path=p, now=1050),
+                             "# Title\n\nText")
+            self.assertIsNone(ms.cache_get_page("https://example.com/page", ttl=100, path=p, now=1101))
+            self.assertEqual(ms.cache_get_page("https://example.com/page", ttl=0, path=p, now=999999),
+                             "# Title\n\nText")
+            st = ms.page_cache_stats(path=p, now=1050)
+            self.assertEqual((st["total"], st["fresh"], st["expired"]), (1, 1, 0))
+
+    def test_fetch_page_text_uses_cache_and_firecrawl(self):
+        import json as _json
+        import tempfile
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "page_cache.json")
+            old_env = os.environ.get("METASEARCH_PAGE_CACHE")
+            os.environ["METASEARCH_PAGE_CACHE"] = p
+            rec = []
+            payload = _json.dumps({"success": True, "data": {"markdown": "# Page\n\nBody text"}}).encode("utf-8")
+            ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+            try:
+                txt, src = ms.fetch_page_text("https://www.example.com/a", timeout=2)
+            finally:
+                ms.NO_PROXY_OPENER = orig
+            self.assertEqual((txt, src), ("# Page\n\nBody text", "firecrawl"))
+
+            class FailOpener:
+                def open(self, *a, **k):
+                    raise AssertionError("не должно быть запроса при свежем кэше")
+
+            ms.NO_PROXY_OPENER = FailOpener()
+            try:
+                txt2, src2 = ms.fetch_page_text("https://example.com/a/", timeout=2)
+            finally:
+                ms.NO_PROXY_OPENER = orig
+                if old_env is None:
+                    os.environ.pop("METASEARCH_PAGE_CACHE", None)
+                else:
+                    os.environ["METASEARCH_PAGE_CACHE"] = old_env
+            self.assertEqual((txt2, src2), ("# Page\n\nBody text", "cache"))
+            self.assertEqual(rec[0].full_url, "https://api.firecrawl.dev/v2/scrape")
+            self.assertIn("Bearer fc-", rec[0].get_header("Authorization") or "Bearer fc-")
+
+    def test_lang_dsl_and_params(self):
+        clean, f = ms.parse_query_dsl("lang:EN searxng")
+        self.assertEqual(clean, "searxng")
+        self.assertEqual(f["lang"], "en")
+        self.assertTrue(ms.filters_active(f))
+        self.assertEqual(ms._ddg_params("поиск", lang="en")["kl"], "us-en")
+        self.assertEqual(ms._searx_language("ru"), "ru-RU")
+        self.assertEqual(ms._searx_language("de-at"), "de-AT")
+        self.assertEqual(ms._searx_language(""), "")
+
+    def test_search_fetch_text_integration(self):
+        orig = ms.ENGINE_FETCH["searx"]
+        orig_ptext = ms.fetch_page_text
+        ms.ENGINE_FETCH["searx"] = lambda q, t, l: [
+            ms.make_item("searx", 1, "SearXNG guide", "https://ex.org/a",
+                         "метапоиск SearXNG движки — кратко", "2026-12-20")]
+        ms.fetch_page_text = lambda url, timeout=10.0, ttl=None: (
+            "Intro sentence. Здесь подробно про метапоиск и SearXNG движки для сайтов. End.", "firecrawl")
+        try:
+            rep = ms.search("метапоиск SearXNG движки", sources="searx", topic="any",
+                            timeout=1.0, cooldown=False, fetch_text=1)
+        finally:
+            ms.ENGINE_FETCH["searx"] = orig
+            ms.fetch_page_text = orig_ptext
+        self.assertEqual(rep["page_text"]["fetched"], 1)
+        self.assertEqual(rep["page_text"]["failed"], 0)
+        r = rep["results"][0]
+        self.assertEqual(r.get("snippet_from_page"), "firecrawl")
+        self.assertEqual(r.get("snippet_extracted"), "firecrawl")
+        self.assertIn("метапоиск", r["snippet"])
+
+    def test_search_tavily_extract_uses_cache(self):
+        import tempfile
+        orig = ms.ENGINE_FETCH["tavily"]
+        orig_tx = ms.tavily_extract_urls
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "page_cache.json")
+            old_env = os.environ.get("METASEARCH_PAGE_CACHE")
+            os.environ["METASEARCH_PAGE_CACHE"] = p
+            ms.cache_put_page("https://ex.org/a", "Intro. Подробно про метапоиск SearXNG движки для сайтов.",
+                              source="firecrawl")
+            ms.ENGINE_FETCH["tavily"] = lambda q, t, l: [
+                ms.make_item("tavily", 1, "SearXNG guide", "https://ex.org/a",
+                             "метапоиск SearXNG движки — кратко", "2026-12-20")]
+            ms.tavily_extract_urls = lambda urls, query, timeout=10.0: (_ for _ in ()).throw(
+                AssertionError("extract не должен вызываться для кэшированного URL"))
+            try:
+                rep = ms.search("метапоиск SearXNG движки", sources="tavily", topic="any",
+                                timeout=1.0, cooldown=False, tavily_extract=1)
+            finally:
+                ms.ENGINE_FETCH["tavily"] = orig
+                ms.tavily_extract_urls = orig_tx
+                if old_env is None:
+                    os.environ.pop("METASEARCH_PAGE_CACHE", None)
+                else:
+                    os.environ["METASEARCH_PAGE_CACHE"] = old_env
+        self.assertTrue(rep["tavily_extract"]["ok"])
+        self.assertEqual(rep["tavily_extract"]["from_cache"], 1)
+        self.assertEqual(rep["tavily_extract"]["extracted"], 0)
+        self.assertEqual(rep["results"][0]["snippet_extracted"], "cache")
+        self.assertIn("метапоиск", rep["results"][0]["snippet"])
 
 
 if __name__ == "__main__":
