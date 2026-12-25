@@ -2,7 +2,7 @@
 
 Один запрос → параллельно несколько источников → дедупликация по URL → единый ранжированный список за 1–4 секунды (с реранком +0,5–2 с). Только стандартная библиотека Python 3.10+, без зависимостей.
 
-- **Источники:** `web` (Tavily + DuckDuckGo HTML + Bing RSS), `searx` (свой SearXNG JSON API, если задан URL), `github` (GitHub Search API), `hf` (Hugging Face API моделей), `hn` (Hacker News Algolia).
+- **Источники:** `web` (Tavily + DuckDuckGo HTML + Bing RSS), `searx` (свой SearXNG JSON API, если задан URL), `rustxng` (свой RustXNG, опционально по `--source rustxng`), `github` (GitHub Search API), `hf` (Hugging Face API моделей), `hn` (Hacker News Algolia).
 - **Темы:** `ai` (по умолчанию: ИИ-инструменты, модели, сервисы), `hw` (локальные модели под слабое железо: 6 ГБ GPU/CPU), `sites` (сайты, SEO/GEO/AEO, 152-ФЗ), `agents` (агенты, OpenCode, скиллы, MCP), `search` (всё про поиск: поисковые системы и движки, выдача, ранжирование, реранк, эмбеддинги, RAG, краулеры), `any` (без фильтра).
 - **Для русских запросов** GitHub/HF/HN ищутся по вытащенным английским ключевым словам.
 - **Слияние:** canonical URL (без www, utm, якоря), RRF score `Σ 1/(60+rank)`, у дубля источники склеиваются (`tavily+github`).
@@ -24,6 +24,7 @@ python --version   # 3.10+
 | `TAVILY_API_KEY` | `~/.config/metasearch/tavily-key.txt` | Tavily (лучшее качество веб-выдачи, 1 кредит/запрос; бесплатный план — 1000/мес; из РФ нужен VPN-прокси `127.0.0.1:7890`) |
 | `GITHUB_TOKEN` | `~/.config/metasearch/github-token.txt` | GitHub Search API: 30 запросов/мин и 5000/ч вместо 10/мин и 60/ч |
 | `SEARXNG_URL` (или `METASEARCH_SEARX_URL`) | `~/.config/metasearch/searx-url.txt` | свой self-hosted SearXNG с включённым JSON (`search.formats: [html, json]`), например `http://127.0.0.1:8888`; при заданном URL входит в источники по умолчанию |
+| `METASEARCH_RUSTXNG_URL` (или `RUSTXNG_URL`) | `~/.config/metasearch/rustxng-url.txt` | свой RustXNG (`/search?format=json`), например `http://127.0.0.1:29483`; дополнительный источник `rustxng`, включается явно в `--source` |
 | `METASEARCH_RERANK_URL` (или `RERANK_URL`) | `~/.config/metasearch/rerank-url.txt` | URL HTTP-сервиса реранка (например `http://127.0.0.1:8788`); реранк по умолчанию выключен, `--rerank` включает; сервис может доставать текст страниц через `trafilatura`, если в документе передан `url` |
 | `METASEARCH_CONFIG_DIR` | — | альтернативная папка с файлами ключей |
 
@@ -56,7 +57,7 @@ python metasearch.py "whisper" --source github,hf --limit 10
 
 | Опция | По умолчанию | Описание |
 |---|---|---|
-| `--source/-s` | `web[,searx],github,hf,hn` | группы `web`, `searx`, `github`, `hf`, `hn` или движки `tavily`, `ddg`, `bing`, `searx`; `searx` включается по умолчанию, если задан его URL |
+| `--source/-s` | `web[,searx],github,hf,hn` | группы `web`, `searx`, `rustxng`, `github`, `hf`, `hn` или движки `tavily`, `ddg`, `bing`, `searx`, `rustxng`; `searx` включается по умолчанию, если задан его URL; `rustxng` — только явно (`--source web,searx,rustxng,github,hf,hn`) |
 | `--topic/-t` | `ai` | `ai`, `hw`, `sites`, `agents`, `search`, `any` |
 | `--limit/-l` | 15 | максимум результатов |
 | `--days` | 0 | отбросить датированные результаты старше N дней (результаты без даты остаются) |

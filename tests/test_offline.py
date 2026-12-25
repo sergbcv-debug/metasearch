@@ -19,6 +19,8 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(ms.parse_sources("web"), ["tavily", "ddg", "bing"])
         self.assertEqual(ms.parse_sources("searx"), ["searx"])
         self.assertEqual(ms.parse_sources("github,hf,hn"), ["github", "hf", "hn"])
+        self.assertEqual(ms.parse_sources("rustxng"), ["rustxng"])
+        self.assertIn("rustxng", ms.ENGINE_FETCH)
         self.assertEqual(ms.parse_sources("tavily,ddg"), ["tavily", "ddg"])
         with self.assertRaises(ValueError):
             ms.parse_sources("nosuch")

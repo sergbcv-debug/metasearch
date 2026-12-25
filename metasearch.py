@@ -50,10 +50,11 @@ MAX_BYTES = 500000
 # Прямое подключение без системного прокси (GitHub API, локальные бесплатные шлюзы).
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-ENGINES = ("tavily", "ddg", "bing", "searx", "github", "hf", "hn")
+ENGINES = ("tavily", "ddg", "bing", "searx", "rustxng", "github", "hf", "hn")
 SOURCE_GROUPS = {
     "web": ("tavily", "ddg", "bing"),
     "searx": ("searx",),
+    "rustxng": ("rustxng",),
     "github": ("github",),
     "hf": ("hf",),
     "hn": ("hn",),
@@ -457,6 +458,37 @@ def fetch_searx(query: str, timeout: float, limit: int) -> list[dict]:
     return out
 
 
+def rustxng_url() -> str:
+    return read_key("rustxng-url.txt", ("METASEARCH_RUSTXNG_URL", "RUSTXNG_URL")).strip().rstrip("/")
+
+
+def fetch_rustxng(query: str, timeout: float, limit: int) -> list[dict]:
+    """Self-hosted RustXNG (профиль standard, 39 движков без ключей): доп. источник."""
+    base = rustxng_url()
+    if not base:
+        raise RuntimeError("RustXNG не настроен (METASEARCH_RUSTXNG_URL или rustxng-url.txt)")
+    cap = max(5, min(int(limit), 20))
+    params = urllib.parse.urlencode({"q": query, "format": "json", "max_results": cap})
+    req = urllib.request.Request(base + "/search?" + params,
+                                 headers={"User-Agent": UA, "Accept": "application/json"})
+    with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    out = []
+    for it in data.get("results") or []:
+        url = it.get("url") or ""
+        title = it.get("title") or ""
+        if not url.startswith("http") or not title:
+            continue
+        sn = it.get("content") or it.get("snippet") or ""
+        date = it.get("publishedDate") or it.get("pubdate") or ""
+        out.append(make_item("rustxng", len(out) + 1, title, url, sn, date))
+        if len(out) >= cap:
+            break
+    if not out:
+        raise RuntimeError("RustXNG: 0 результатов")
+    return out
+
+
 def fetch_github(query: str, timeout: float, limit: int) -> list[dict]:
     per_page = max(5, min(int(limit), 10))
     headers = {"User-Agent": "metasearch", "Accept": "application/vnd.github+json"}
@@ -589,6 +621,7 @@ ENGINE_FETCH = {
     "ddg": fetch_ddg,
     "bing": fetch_bing,
     "searx": fetch_searx,
+    "rustxng": fetch_rustxng,
     "github": fetch_github,
     "hf": fetch_hf,
     "hn": fetch_hn,
@@ -788,7 +821,7 @@ def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[
 
 
 def parse_sources(value: str | None) -> list[str]:
-    """Разобрать --source в список движков (группы web/searx/github/hf/hn)."""
+    """Разобрать --source в список движков (группы web/searx/rustxng/github/hf/hn)."""
     names = [x.strip().lower() for x in re.split(r"[, ]+", value or "") if x.strip()]
     if not names:
         names = ["web", "searx", "github", "hf", "hn"] if searx_url() else ["web", "github", "hf", "hn"]
@@ -1119,7 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("query", nargs="*", help="поисковый запрос (или текст запроса при --mark)")
     p.add_argument("-s", "--source", default=None,
-                   help="источники: web, searx, github, hf, hn (или движки: tavily, ddg, bing, searx); "
+                   help="источники: web, searx, rustxng, github, hf, hn (или движки: tavily, ddg, bing, searx, rustxng); "
                         "по умолчанию web[,searx],github,hf,hn")
     p.add_argument("-t", "--topic", default="ai",
                    help="наша тема: ai (по умолчанию), hw, sites, agents, search, any")
