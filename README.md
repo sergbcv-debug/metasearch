@@ -172,6 +172,16 @@ python feedback_from_history.py --candidates worker/candidates.jsonl \
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | python -X utf8 metasearch_mcp.py
 ```
 
+## Свой индекс (`own`) и YouTube (`youtube`) — с v0.9.1
+
+- `own` — поиск по своему индексу SQLite FTS5 (ownindex): путь из `METASEARCH_OWN_DB` или `~/.config/opencode/ownindex-db.txt`,
+  по умолчанию `ownindex/data/ownindex.sqlite3` рядом с `metasearch.py`; входит в default-источники, если БД есть; вес 1.05;
+  русский запрос к англ. корпусу при 0 результатов переводится через локальную Qwen (`translate_query_keywords`).
+  `--source own`, bang `!own`.
+- `youtube` — `yt-dlp ytsearchN` (метаданные, скоринг свежесть/просмотры/лайки), через прокси `METASEARCH_YT_PROXY`
+  (по умолчанию `http://127.0.0.1:7890`); без прокси — ошибка в `engines`, выдача не падает; `--source youtube`, `!yt`.
+- Краулер и наполнение индекса — `C:\Projects\tools\search\ownindex` (соседний проект, не в этом репозитории): `crawl`, `youtube`.
+
 ## Тесты
 
 ```bash
@@ -187,7 +197,7 @@ python tests/test_offline.py
 - **Bing RSS** иногда отдаёт мусор по редким запросам; тематический фильтр отсекает явно нерелевантное, но не всё.
 - **HF API** ищет по подстрокам имён моделей, поэтому для общих фраз ключевое слово может дать неожиданные модели; для конкретных моделей (`whisper`, `ocr`, `qwen`) работает хорошо.
 - **--days** фильтрует только результаты с датой; веб-выдача DDG/Bing дат обычно не даёт.
-- Нет AI-сводки со ссылками, кэша, YouTube/Google News и веб-интерфейса — это возможные следующие шаги.
+- Нет AI-сводки со ссылками и веб-интерфейса — это возможные следующие шаги; YouTube-результаты идут отдельным источником `youtube`, Google News — через SearXNG (news-интенты).
 
 ## Лицензия
 

@@ -21,9 +21,12 @@ import html
 import inspect
 import io
 import json
+import math
 import os
 import re
 import socket
+import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -32,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.8.5"
+VERSION = "0.9.1"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -53,7 +56,7 @@ MAX_BYTES = 500000
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 ENGINES = ("tavily", "ddg", "bing", "searx", "firecrawl", "mwmbl", "bingnews", "rustxng",
-           "github", "hf", "hn", "wikipedia", "stackexchange")
+           "github", "hf", "hn", "wikipedia", "stackexchange", "own", "youtube")
 SOURCE_GROUPS = {
     "web": ("tavily", "ddg", "bing", "firecrawl", "mwmbl", "bingnews"),
     "searx": ("searx",),
@@ -63,6 +66,8 @@ SOURCE_GROUPS = {
     "hn": ("hn",),
     "wikipedia": ("wikipedia",),
     "stackexchange": ("stackexchange",),
+    "own": ("own",),
+    "youtube": ("youtube",),
 }
 TAVILY_SCORE_MIN = 0.5
 GH_MIN_STARS_DEFAULT = int(os.environ.get("METASEARCH_GH_MIN_STARS", "10") or 0)
@@ -88,6 +93,8 @@ SOURCE_WEIGHTS = {
     "hn": 0.90,
     "wikipedia": 0.95,
     "stackexchange": 0.90,
+    "own": 1.05,
+    "youtube": 0.95,
 }
 CONSENSUS_ALPHA = 0.50
 MAX_PER_HOST_DEFAULT = 3
@@ -908,6 +915,25 @@ def searx_url() -> str:
     return read_key("searx-url.txt", ("METASEARCH_SEARX_URL", "SEARXNG_URL")).strip().rstrip("/")
 
 
+def own_db_path() -> str:
+    """Путь к базе своего индекса (ownindex): env METASEARCH_OWN_DB/OWNINDEX_DB, ownindex-db.txt или рядом."""
+    for name in ("METASEARCH_OWN_DB", "OWNINDEX_DB"):
+        v = (os.environ.get(name) or "").strip()
+        if v:
+            return v
+    for d in CONFIG_DIRS:
+        p = os.path.join(d, "ownindex-db.txt")
+        try:
+            if os.path.isfile(p):
+                v = io.open(p, encoding="utf-8").read().strip()
+                if v:
+                    return v
+        except Exception:
+            pass
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ownindex", "data", "ownindex.sqlite3")
+    return p if os.path.isfile(p) else ""
+
+
 def default_sources() -> str:
     parts = ["web"]
     if searx_url():
@@ -916,6 +942,8 @@ def default_sources() -> str:
     if rustxng_url():
         parts.append("rustxng")
     parts += ["wikipedia", "stackexchange"]
+    if own_db_path():
+        parts.append("own")
     return ",".join(parts)
 
 
@@ -1264,6 +1292,166 @@ def fetch_stackexchange(query: str, timeout: float, limit: int) -> list[dict]:
     return out
 
 
+# ---------------- свой индекс (ownindex) и YouTube ----------------
+
+def _own_fts_query(query: str) -> str:
+    """Запрос к FTS5 ownindex: фразы в кавычках + слова с префиксами для словоформ."""
+    phrases = re.findall(r'"([^"]+)"', query or "")
+    rest = re.sub(r'"[^"]+"', " ", query or "")
+    words = [w.lower() for w in re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", rest) if len(w) > 1]
+    groups = []
+    for ph in phrases:
+        ph = " ".join(re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", ph.lower()))
+        if ph:
+            groups.append('"' + ph + '"')
+    for w in words:
+        vars_ = [w]
+        if len(w) >= 6:
+            vars_.append(w[:5] + "*")
+        elif len(w) >= 4:
+            vars_.append(w[:4] + "*")
+        groups.append("(" + " OR ".join(dict.fromkeys(vars_)) + ")")
+    return " AND ".join(groups)
+
+
+def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
+    """Свой индекс ownindex (SQLite FTS5): обойдённые страницы и YouTube-транскрипты."""
+    db = own_db_path()
+    if not db:
+        raise RuntimeError("ownindex не настроен (ownindex-db.txt или METASEARCH_OWN_DB)")
+    if not os.path.isfile(db):
+        raise RuntimeError("БД ownindex не найдена: " + db)
+    q = _own_fts_query(query)
+    if not q:
+        return []
+    con = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    sql = ("SELECT p.url, p.title, p.host, p.fetched_at, bm25(pages_fts, 10.0, 1.0) AS rank, "
+           "snippet(pages_fts, 1, '«', '»', '…', 24) AS snip "
+           "FROM pages_fts JOIN pages p ON p.id = pages_fts.rowid "
+           "WHERE pages_fts MATCH :q ORDER BY rank LIMIT :lim")
+    def _run_own(qq):
+        try:
+            return con.execute(sql, dict(q=qq, lim=max(limit * 4, 20))).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+    try:
+        rows = _run_own(q) or _run_own(" OR ".join(g.strip("()") for g in q.split(" AND ")))
+        if not rows and re.search(r"[А-Яа-яЁё]", query or ""):
+            # русский запрос к англ. корпусу: переводим ключи через Qwen (кэш query_cache.json)
+            kws = translate_query_keywords(query)
+            if kws:
+                q2 = _own_fts_query(" ".join(kws[:4]))
+                rows = _run_own(q2) or _run_own(" OR ".join(g.strip("()") for g in q2.split(" AND ")))
+    finally:
+        con.close()
+    now = time.time()
+    scored = []
+    for r in rows:
+        age = max(0.0, (now - (r["fetched_at"] or now)) / 86400.0)
+        fresh = 1.15 if age <= 14 else (1.05 if age <= 90 else 1.0)
+        date = time.strftime("%Y-%m-%d", time.localtime(r["fetched_at"] or now))
+        scored.append(((-float(r["rank"])) * fresh, date, r))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    out = []
+    for score, date, r in scored[:limit]:
+        sn = " ".join((r["snip"] or "").split())
+        out.append(make_item("own", len(out) + 1, r["title"] or r["url"], r["url"], sn, date))
+    return out
+
+
+YT_DLP_DEFAULT = os.path.join(
+    os.path.expanduser("~"),
+    r"AppData\Local\Microsoft\WinGet\Packages\yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe\yt-dlp.exe")
+
+
+def yt_proxy() -> str:
+    return (os.environ.get("METASEARCH_YT_PROXY") or "http://127.0.0.1:7890").strip()
+
+
+def _proxy_reachable(proxy_url: str, timeout: float = 0.6) -> bool:
+    try:
+        p = urllib.parse.urlsplit(proxy_url)
+        with socket.create_connection((p.hostname or "127.0.0.1", p.port or 7890), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _yt_views(n) -> str:
+    try:
+        v = int(n)
+    except Exception:
+        return ""
+    if v >= 1000000:
+        return "%.1f млн просмотров" % (v / 1000000.0)
+    if v >= 1000:
+        return "%.1f тыс. просмотров" % (v / 1000.0)
+    return "%d просмотров" % v
+
+
+def fetch_youtube(query: str, timeout: float, limit: int) -> list[dict]:
+    """YouTube через yt-dlp (ytsearch): из РФ нужен прокси TorIP 7890; скоринг свежесть/просмотры/лайки."""
+    yt = (os.environ.get("METASEARCH_YT_DLP") or YT_DLP_DEFAULT).strip()
+    if not os.path.isfile(yt):
+        raise RuntimeError("yt-dlp не найден: " + yt)
+    proxy = yt_proxy()
+    if not _proxy_reachable(proxy):
+        raise RuntimeError("прокси %s закрыт (TorIP не запущен)" % proxy)
+    n = max(3, min(int(limit) * 2, 15))
+    fmt = "%(id)s\t%(title)s\t%(channel)s\t%(view_count)s\t%(like_count)s\t%(duration)s\t%(upload_date)s"
+    args = [yt, "--proxy", proxy, "--flat-playlist", "--playlist-end", str(n), "--ignore-errors",
+            "--no-warnings", "--print", fmt, "ytsearch%d:%s" % (n, query)]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=max(float(timeout), 8.0))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("YouTube таймаут")
+    now = time.time()
+    scored = []
+    for line in (r.stdout or "").splitlines():
+        p = line.split("\t")
+        if len(p) < 7:
+            continue
+        vid, title, channel, views, likes, dur, date = p[:7]
+        if not vid or not title:
+            continue
+        try:
+            views_i = int(views)
+        except Exception:
+            views_i = 0
+        try:
+            likes_i = int(likes)
+        except Exception:
+            likes_i = 0
+        d_iso = iso_date(date)
+        age = None
+        if d_iso:
+            try:
+                age = max(0.0, (now - time.mktime(time.strptime(d_iso, "%Y-%m-%d"))) / 86400.0)
+            except Exception:
+                age = None
+        fresh = max(0.0, 1.0 - age / 400.0) if age is not None else 0.5
+        reach = (math.log10(views_i + 10) / 6.0) if views_i else 0.0
+        love = min(1.0, (likes_i / views_i) * 40.0) if views_i and likes_i else 0.0
+        score = fresh * 0.45 + reach * 0.35 + love * 0.20
+        try:
+            dur_s = int(float(dur))
+        except Exception:
+            dur_s = 0
+        dur_txt = "%d:%02d" % (dur_s // 60, dur_s % 60) if dur_s else "?"
+        sn = "YouTube · %s · %s · %s" % (channel or "?", dur_txt, _yt_views(views_i))
+        scored.append((score, make_item("youtube", 0, title,
+                                        "https://www.youtube.com/watch?v=" + vid, sn, d_iso)))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    out = []
+    for i, (score, it) in enumerate(scored[:limit], 1):
+        it["rank"] = i
+        out.append(it)
+    return out
+
+
 ENGINE_FETCH = {
     "tavily": fetch_tavily,
     "ddg": fetch_ddg,
@@ -1278,6 +1466,8 @@ ENGINE_FETCH = {
     "hn": fetch_hn,
     "wikipedia": fetch_wikipedia,
     "stackexchange": fetch_stackexchange,
+    "own": fetch_own,
+    "youtube": fetch_youtube,
 }
 
 
@@ -1834,6 +2024,7 @@ BANGS = {
     "rx": "rustxng", "rustxng": "rustxng",
     "wiki": "wikipedia", "wikipedia": "wikipedia",
     "so": "stackexchange", "stackexchange": "stackexchange",
+    "own": "own", "yt": "youtube", "youtube": "youtube",
 }
 
 
@@ -2138,7 +2329,7 @@ def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[
             qhit = True
         # github/hf/hn сами ищут по словам запроса; веб-результатам
         # предпочтительного домена тематическое совпадение всё равно нужно.
-        query_engine = any(e in ("github", "hf", "hn") for e in r["engines"])
+        query_engine = any(e in ("github", "hf", "hn", "own", "youtube") for e in r["engines"])
         if rx and not hit and not (pref_domain and query_engine):
             dropped += 1
             continue
@@ -2168,6 +2359,8 @@ def parse_sources(value: str | None) -> list[str]:
         if rustxng_url():
             names.append("rustxng")
         names += ["wikipedia", "stackexchange"]
+        if own_db_path():
+            names.append("own")
     engines: list[str] = []
     for n in names:
         if n in SOURCE_GROUPS:
@@ -2682,10 +2875,10 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="metasearch",
         description="Единый метапоиск по интернету: web (Tavily/DDG/Bing/Firecrawl/Mwmbl/BingNews), SearXNG, RustXNG, "
-                    "GitHub, HF, HN, Wikipedia, StackExchange; журнал полезности ссылок.",
+                    "GitHub, HF, HN, Wikipedia, StackExchange, свой индекс own (SQLite FTS5), YouTube; журнал полезности ссылок.",
         epilog=(
             "Операторы запроса: site: -site: filetype: intitle: inurl: after: before: date:> lang:; "
-            "bangs: !gh !hf !hn !sx !ddg !bing !tx !rx !wiki !so !w.\n"
+            "bangs: !gh !hf !hn !sx !ddg !bing !tx !rx !wiki !so !own !yt !w.\n"
             "Переменные окружения:\n"
             "  METASEARCH_TAVILY_DEPTH=basic|fast|ultra-fast|advanced; METASEARCH_TAVILY_EXCLUDE=домены (через запятую)\n"
             "  METASEARCH_FIRECRAWL_CATEGORIES=research,pdf,developer,gov; METASEARCH_FIRECRAWL_EXCLUDE=домены\n"
@@ -2695,6 +2888,8 @@ def main(argv: list[str] | None = None) -> int:
             "relevance|last_edit|create_timestamp|incoming_links|title_natural\n"
             "  METASEARCH_SCRAPE_INCLUDE_TAGS=article,main; METASEARCH_SCRAPE_EXCLUDE_TAGS=nav,footer "
             "(Firecrawl /v2/scrape для --fetch-text)\n"
+            "  METASEARCH_OWN_DB=путь к ownindex.sqlite3 (свой индекс; по умолчанию ownindex-db.txt или рядом ownindex/); "
+            "METASEARCH_YT_PROXY=http://127.0.0.1:7890 (TorIP, иначе youtube пропущен); METASEARCH_YT_DLP=путь к yt-dlp.exe\n"
             "Особенности движков: DDG — POST html.duckduckgo.com; Bing RSS не понимает операторов (чистим их); "
             "BingNews RSS — без чистки, setlang=ru; Yandex идёт через SearXNG (language ru-RU/en-US); "
             "Tavily — только через VPN-прокси 127.0.0.1:7890; Wikipedia понимает операторы CirrusSearch "

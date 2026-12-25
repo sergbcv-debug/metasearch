@@ -1540,5 +1540,56 @@ class TestHelpers(unittest.TestCase):
             os.environ.update(old_env)
 
 
+class TestOwnAndYouTube(unittest.TestCase):
+    def test_own_fts_query(self):
+        q = ms._own_fts_query('"search syntax" site operator')
+        self.assertIn('"search syntax"', q)
+        self.assertIn("(site OR site*)", q)
+        self.assertIn(" AND ", q)
+        q2 = ms._own_fts_query("поисковая машина")
+        self.assertIn("поиск*", q2)
+        self.assertIn("машин*", q2)
+        self.assertEqual(ms._own_fts_query(""), "")
+
+    def test_own_youtube_parse_and_bangs(self):
+        self.assertEqual(ms.parse_sources("own"), ["own"])
+        self.assertEqual(ms.parse_sources("youtube"), ["youtube"])
+        self.assertIn("own", ms.ENGINE_FETCH)
+        self.assertIn("youtube", ms.ENGINE_FETCH)
+        self.assertEqual(ms.parse_bang("!yt searxng tutorial"), ("youtube", "searxng tutorial"))
+        self.assertEqual(ms.parse_bang("!own search syntax"), ("own", "search syntax"))
+
+    def test_fetch_youtube_proxy_closed(self):
+        old_proxy = os.environ.get("METASEARCH_YT_PROXY")
+        old_yt = os.environ.get("METASEARCH_YT_DLP")
+        os.environ["METASEARCH_YT_PROXY"] = "http://127.0.0.1:9"
+        os.environ["METASEARCH_YT_DLP"] = os.path.abspath(__file__)
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                ms.fetch_youtube("test", 5.0, 3)
+            self.assertIn("прокси", str(cm.exception))
+        finally:
+            for k, old in (("METASEARCH_YT_PROXY", old_proxy), ("METASEARCH_YT_DLP", old_yt)):
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+
+    def test_own_db_path_env_and_missing(self):
+        import tempfile
+        old = os.environ.get("METASEARCH_OWN_DB")
+        tmp = os.path.join(tempfile.gettempdir(), "metasearch_test_own_missing.sqlite3")
+        try:
+            os.environ["METASEARCH_OWN_DB"] = tmp
+            self.assertEqual(ms.own_db_path(), tmp)
+            with self.assertRaises(RuntimeError):
+                ms.fetch_own("search", 2.0, 5)
+        finally:
+            if old is None:
+                os.environ.pop("METASEARCH_OWN_DB", None)
+            else:
+                os.environ["METASEARCH_OWN_DB"] = old
+
+
 if __name__ == "__main__":
     unittest.main()
