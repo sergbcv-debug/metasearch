@@ -659,6 +659,25 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(p["time_range"], "week")
         self.assertEqual(p["search_depth"], "basic")
         self.assertNotIn("topic", p)
+        self.assertEqual(p["chunks_per_source"], 3)
+        self.assertEqual(p["search_depth"], "basic")
+        old_ex = os.environ.get("METASEARCH_TAVILY_EXCLUDE")
+        old_d = os.environ.get("METASEARCH_TAVILY_DEPTH")
+        os.environ["METASEARCH_TAVILY_EXCLUDE"] = "spam.example, junk.example"
+        os.environ["METASEARCH_TAVILY_DEPTH"] = "fast"
+        try:
+            p3 = ms._tavily_payload("q", 5, 0)
+        finally:
+            if old_ex is None:
+                os.environ.pop("METASEARCH_TAVILY_EXCLUDE", None)
+            else:
+                os.environ["METASEARCH_TAVILY_EXCLUDE"] = old_ex
+            if old_d is None:
+                os.environ.pop("METASEARCH_TAVILY_DEPTH", None)
+            else:
+                os.environ["METASEARCH_TAVILY_DEPTH"] = old_d
+        self.assertEqual(p3["exclude_domains"], ["spam.example", "junk.example"])
+        self.assertEqual(p3["search_depth"], "fast")
         p2 = ms._tavily_payload("новости ИИ за неделю", 8, 0)
         self.assertEqual(p2["topic"], "news")
         self.assertNotIn("time_range", p2)
@@ -685,7 +704,7 @@ class TestHelpers(unittest.TestCase):
     def test_ddg_params(self):
         p = ms._ddg_params("поисковый движок", 7)
         self.assertEqual(p["kl"], "ru-ru")
-        self.assertEqual(p["kp"], "-1")
+        self.assertEqual(p["kp"], "-2")
         self.assertEqual(p["df"], "w")
         p_long = ms._ddg_params("я " * 400, 7)
         self.assertEqual(len(p_long["q"]), 499)  # длинный запрос обрезается
@@ -746,6 +765,7 @@ class TestHelpers(unittest.TestCase):
         self.assertIn("stars:>10", url)
         self.assertIn("archived:false", url)
         self.assertIn("pushed:>", url)
+        self.assertIn("in:name,description,readme", url)
 
     def test_hn_url_params(self):
         import time as _time
@@ -852,6 +872,7 @@ class TestHelpers(unittest.TestCase):
         self.assertTrue(it["date"].startswith("2025-") or it["date"].startswith("2026-"))
         self.assertIn("filter=withbody", rec[0].full_url)
         self.assertIn("site=stackoverflow", rec[0].full_url)
+        self.assertIn("answers=1", rec[0].full_url)
 
 
     # ---------- шаг 5: кэш страниц с TTL, fetch-text, DSL lang: ----------
@@ -988,6 +1009,388 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(rep["tavily_extract"]["extracted"], 0)
         self.assertEqual(rep["results"][0]["snippet_extracted"], "cache")
         self.assertIn("метапоиск", rep["results"][0]["snippet"])
+
+
+    # ---------- шаг 6: Qwen-понимание запроса, кэш, Qwen-ответ ----------
+
+    def test_parse_qwen_json(self):
+        txt = "```json\n{\"intent\": \"QUESTION\", \"corrected\": \"что такое SearXNG?\", " \
+              "\"entities\": \"SearXNG, метапоиск\", \"synonyms\": [\"метапоиск\", \"metasearch\", \"searx\"], " \
+              "\"en_query\": \"searxng metasearch\"}\n```"
+        r = ms._parse_qwen_json(txt)
+        self.assertEqual(r["intent"], "question")
+        self.assertEqual(r["corrected"], "что такое SearXNG?")
+        self.assertEqual(r["entities"], ["SearXNG", "метапоиск"])
+        self.assertEqual(len(r["synonyms"]), 3)
+        self.assertEqual(r["en_query"], "searxng metasearch")
+        r2 = ms._parse_qwen_json('{"intent":"weird","corrected":""}')
+        self.assertEqual(r2["intent"], "general")
+        self.assertEqual(r2["entities"], [])
+        self.assertIsNone(ms._parse_qwen_json("не json вообще"))
+        self.assertIsNone(ms._parse_qwen_json(""))
+
+    def test_qwen_understand_cache_and_parse(self):
+        import json as _json
+        import tempfile
+        payload = _json.dumps({"intent": "news", "corrected": "новости SearXNG",
+                               "entities": ["SearXNG"], "synonyms": ["searxng release"],
+                               "en_query": "SearXNG news"}, ensure_ascii=False)
+        calls = {"n": 0}
+        orig_chat = ms.qwen_chat
+
+        def fake_chat(system, user, timeout=8.0, max_tokens=200):
+            calls["n"] += 1
+            return payload
+
+        ms.qwen_chat = fake_chat
+        with tempfile.TemporaryDirectory() as d:
+            old_env = os.environ.get("METASEARCH_QWEN_CACHE")
+            os.environ["METASEARCH_QWEN_CACHE"] = os.path.join(d, "qwen_understand.json")
+            try:
+                r1 = ms.qwen_understand("новости SearXNG", timeout=2)
+                r2 = ms.qwen_understand("новости SearXNG", timeout=2)
+            finally:
+                ms.qwen_chat = orig_chat
+                if old_env is None:
+                    os.environ.pop("METASEARCH_QWEN_CACHE", None)
+                else:
+                    os.environ["METASEARCH_QWEN_CACHE"] = old_env
+        self.assertEqual(r1["intent"], "news")
+        self.assertEqual(r2["corrected"], "новости SearXNG")
+        self.assertEqual(calls["n"], 1)  # второй раз из кэша
+
+    def test_qwen_understand_returns_none_on_error(self):
+        orig_chat = ms.qwen_chat
+        ms.qwen_chat = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+        try:
+            r = ms.qwen_understand("уникальный запрос без кэша", timeout=1, use_cache=False)
+        finally:
+            ms.qwen_chat = orig_chat
+        self.assertIsNone(r)
+
+    def test_search_qwen_integration(self):
+        orig_fetch = ms.ENGINE_FETCH["searx"]
+        orig_und = ms.qwen_understand
+        orig_ans = ms.qwen_answer
+        seen = {}
+
+        def fake_fetch(q, t, l):
+            seen["q"] = q
+            return [ms.make_item("searx", 1, "SearXNG guide", "https://ex.org/g",
+                                 "SearXNG guide page info", "2026-12-20")]
+
+        ms.ENGINE_FETCH["searx"] = fake_fetch
+        ms.qwen_understand = lambda q, timeout=None, use_cache=True: {
+            "intent": "question", "corrected": "SearXNG guide", "entities": ["SearXNG"],
+            "synonyms": ["metasearch"], "en_query": "SearXNG guide"}
+        ans_seen = {}
+        ms.qwen_answer = lambda q, results, timeout=None, max_results=4: (
+            ans_seen.setdefault("q", q), "SearXNG — открытый метапоиск.")[1]
+        try:
+            rep = ms.search("SearXNG guied?", sources="searx", topic="any", timeout=1.0,
+                            cooldown=False, qwen=True)
+        finally:
+            ms.ENGINE_FETCH["searx"] = orig_fetch
+            ms.qwen_understand = orig_und
+            ms.qwen_answer = orig_ans
+        self.assertEqual(rep["raw_query"], "SearXNG guied?")
+        self.assertEqual(rep["query"], "SearXNG guide")
+        self.assertEqual(seen["q"], "SearXNG guide")
+        self.assertEqual(rep["intent"]["primary"], "question")
+        self.assertEqual(rep["intent"]["source"], "qwen")
+        self.assertEqual(rep["qwen"]["entities"], ["SearXNG"])
+        self.assertEqual(ans_seen["q"], "SearXNG guide")
+        self.assertEqual(rep["qwen_answer"], "SearXNG — открытый метапоиск.")
+
+
+    # ---------- шаг 7: RustXNG в default и news-категория SearXNG ----------
+
+    def test_default_sources_include_rustxng_when_configured(self):
+        old = {k: os.environ.get(k) for k in ("METASEARCH_SEARX_URL", "SEARXNG_URL",
+                                              "METASEARCH_RUSTXNG_URL", "RUSTXNG_URL")}
+        os.environ["METASEARCH_SEARX_URL"] = "http://127.0.0.1:9"
+        os.environ["METASEARCH_RUSTXNG_URL"] = "http://127.0.0.1:9"
+        try:
+            src = ms.default_sources()
+            self.assertIn("searx", src.split(","))
+            self.assertIn("rustxng", src.split(","))
+            self.assertIn("rustxng", ms.parse_sources(None))
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_fetch_searx_news_categories(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        old_env = {k: os.environ.get(k) for k in ("METASEARCH_SEARX_URL", "SEARXNG_URL")}
+        os.environ["METASEARCH_SEARX_URL"] = "http://127.0.0.1:9"
+        payload = _json.dumps({"results": [{
+            "url": "https://news.example/1", "title": "Новость ИИ",
+            "content": "текст", "engine": "bing news"}]}).encode("utf-8")
+        rec = []
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            items = ms.fetch_searx("новости ИИ", 2, 5, intent="news")
+            ms.fetch_searx("новости ИИ", 2, 5)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(len(items), 1)
+        self.assertIn("categories=general%2Cnews", rec[0].full_url)
+        self.assertNotIn("categories=", rec[1].full_url)
+        self.assertIn("engines=", rec[1].full_url)
+        self.assertIn("yandex", rec[1].full_url)
+
+    def test_fetch_firecrawl_news_papers(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        payload = _json.dumps({"success": True, "data": {
+            "web": [{"url": "https://w.example/1", "title": "Web", "description": "d"}],
+            "news": [{"url": "https://n.example/1", "title": "News", "snippet": "s", "date": "2026-12-24"}],
+            "papers": [{"title": "Paper X", "abstract": "abs", "primaryId": "arxiv:2610.34408"}],
+        }}).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            items = ms.fetch_firecrawl("test", timeout=2, limit=10, intent="news", topic="ai")
+            ms.fetch_firecrawl("test", timeout=2, limit=10, intent="general", topic="sites")
+        finally:
+            ms.NO_PROXY_OPENER = orig
+        self.assertEqual([x["url"] for x in items],
+                         ["https://w.example/1", "https://n.example/1", "https://arxiv.org/abs/2610.34408"])
+        b1 = _json.loads(rec[0].data.decode("utf-8"))
+        b2 = _json.loads(rec[1].data.decode("utf-8"))
+        self.assertEqual(b1["sources"], ["web", "news", "papers"])
+        self.assertEqual(b2["sources"], ["web"])
+
+
+    # ---------- шаг 8: глубокие правки по сайтам движков (v0.8.3) ----------
+
+    def test_fetch_ddg_post_and_headers(self):
+        seen = {}
+        html_text = ('<a class="result__a" href="https://example.com/a">Result title one</a>'
+                     '<a class="result__snippet">Snippet text here</a>')
+
+        def fake_get(url, timeout=12.0, headers=None, opener=None, data=None):
+            seen.update({"url": url, "headers": headers or {}, "data": data or {}, "timeout": timeout})
+            return html_text
+
+        orig = ms.http_get_text
+        ms.http_get_text = fake_get
+        try:
+            items = ms.fetch_ddg("поисковый движок", 2, 5, days=7)
+        finally:
+            ms.http_get_text = orig
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["engine"], "ddg")
+        self.assertEqual(items[0]["url"], "https://example.com/a")
+        self.assertEqual(seen["url"], "https://html.duckduckgo.com/html/")
+        self.assertEqual(seen["data"]["q"], "поисковый движок")
+        self.assertEqual(seen["data"]["kp"], "-2")
+        self.assertEqual(seen["data"]["kl"], "ru-ru")
+        self.assertEqual(seen["data"]["df"], "w")
+        self.assertEqual(seen["data"]["b"], "")
+        self.assertEqual(seen["headers"].get("Sec-Fetch-Dest"), "document")
+        self.assertIn("kl=ru-ru", seen["headers"].get("Cookie", ""))
+        self.assertIn("df=w", seen["headers"].get("Cookie", ""))
+
+    def test_fetch_mwmbl_limit_and_empty_title(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        payload = _json.dumps([{"url": "https://no-title.example/x", "title": [],
+                                "extract": "text", "source": "mwmbl"}]).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            items = ms.fetch_mwmbl("очень длинный запрос " * 10, 2, 5)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["title"])
+        from urllib.parse import urlsplit, parse_qs, unquote
+        q = parse_qs(urlsplit(rec[0].full_url).query).get("s", [""])[0]
+        self.assertLessEqual(len(q), 101)
+        self.assertTrue(q.endswith(" "))
+        self.assertEqual(len(q.rstrip()), 100)
+
+    def test_rustxng_params(self):
+        p = ms._rustxng_params("поиск метапоиск", 50)
+        self.assertEqual(p["language"], "ru")
+        self.assertEqual(p["max_results"], 30)
+        self.assertEqual(p["strategy"], "staged")
+        self.assertEqual(p["timeout_limit"], 3.0)
+        p2 = ms._rustxng_params("search engine", 8)
+        self.assertEqual(p2["language"], "en")
+        self.assertEqual(p2["max_results"], 8)
+        p3 = ms._rustxng_params("search", 8, lang="de-DE")
+        self.assertEqual(p3["language"], "de")
+
+    def test_firecrawl_date_and_sources(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        orig = ms.NO_PROXY_OPENER
+        rec = []
+        payload = _json.dumps({"success": True, "data": {"web": [
+            {"url": "https://w.example/1", "title": "Web", "description": "d"}]}}).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        try:
+            ms.fetch_firecrawl("test", timeout=2, limit=5, intent="news", topic="ai", days=7)
+        finally:
+            ms.NO_PROXY_OPENER = orig
+        body = _json.loads(rec[0].data.decode("utf-8"))
+        self.assertEqual(body["sources"], ["web", "news", "papers"])
+        self.assertIn("from", body.get("date", {}))
+        self.assertRegex(body["date"]["from"], r"^\d{4}-\d{2}-\d{2}$")
+
+
+    # ---------- шаг 9 (v0.8.4): HF filter/trending, GitHub in:, SE answers, Tavily env ----------
+
+    def test_hf_filter_and_url(self):
+        import json as _json
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                return self.payload
+
+        class FakeOpener:
+            def __init__(self, payload, rec):
+                self.payload = payload
+                self.rec = rec
+
+            def open(self, req, timeout=None):
+                self.rec.append(req)
+                return FakeResp(self.payload)
+
+        self.assertEqual(ms._hf_filter("локальная озвучка речи tts"), "text-to-speech")
+        self.assertEqual(ms._hf_filter("распознавание речи whisper"), "automatic-speech-recognition")
+        self.assertEqual(ms._hf_filter("ocr документов"), "image-text-to-text")
+        self.assertEqual(ms._hf_filter("просто запрос"), "")
+        orig_op = ms.NO_PROXY_OPENER
+        orig_kw = ms.english_query_keywords
+        rec = []
+        payload = _json.dumps([{"id": "org/tts-model", "tags": ["tts"], "downloads": 5, "likes": 1}]).encode("utf-8")
+        ms.NO_PROXY_OPENER = FakeOpener(payload, rec)
+        ms.english_query_keywords = lambda query, maxn=3: ["tts"]
+        try:
+            items = ms.fetch_hf("озвучка текста tts", timeout=2, limit=5)
+            ms.fetch_hf("озвучка текста tts", timeout=2, limit=5, intent="news")
+        finally:
+            ms.NO_PROXY_OPENER = orig_op
+            ms.english_query_keywords = orig_kw
+        self.assertEqual(len(items), 1)
+        from urllib.parse import unquote
+        u1 = unquote(rec[0].full_url)
+        u2 = unquote(rec[1].full_url)
+        self.assertIn("filter=text-to-speech", u1)
+        self.assertIn("sort=downloads", u1)
+        self.assertIn("sort=trendingScore", u2)
 
 
 if __name__ == "__main__":

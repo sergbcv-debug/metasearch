@@ -32,7 +32,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.7.0"
+VERSION = "0.8.4"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -264,11 +264,19 @@ def strip_tags(text: str) -> str:
 
 
 def http_get_text(url: str, timeout: float = 12.0, headers: dict | None = None,
-                  opener=None) -> str:
+                  opener=None, data=None) -> str:
     hdrs = {"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
+    body = None
+    if data is not None:
+        if isinstance(data, (dict, list, tuple)):
+            body = urllib.parse.urlencode(data).encode("utf-8")
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+        else:
+            body = data
+    req = urllib.request.Request(url, data=body, headers=hdrs)
     op = opener or urllib.request.build_opener()
     with op.open(req, timeout=timeout) as r:
         raw = r.read(MAX_BYTES)
@@ -356,8 +364,12 @@ def _days_to_tavily_range(days: int) -> str:
 
 def _tavily_payload(query: str, limit: int, days: int = 0) -> dict:
     """Тело POST /search: include_usage, time_range из --days, topic=news для новостного интента."""
+    depth = (os.environ.get("METASEARCH_TAVILY_DEPTH") or "basic").strip() or "basic"
     payload = {"query": query, "max_results": max(5, min(int(limit), 10)),
-               "search_depth": "basic", "include_usage": True}
+               "search_depth": depth, "include_usage": True, "chunks_per_source": 3}
+    excludes = [d.strip() for d in (os.environ.get("METASEARCH_TAVILY_EXCLUDE") or "").split(",") if d.strip()]
+    if excludes:
+        payload["exclude_domains"] = excludes[:150]
     tr = _days_to_tavily_range(days)
     if tr:
         payload["time_range"] = tr
@@ -523,10 +535,10 @@ def _ddg_kl(lang: str) -> str:
 
 
 def _ddg_params(query: str, days: int = 0, lang: str = "") -> dict:
-    """Параметры HTML-входа DDG: q ≤499, kl (lang: или ru-ru для кириллицы), kp=-1, df из --days."""
+    """Параметры HTML-входа DDG: q ≤499, kl (lang: или ru-ru для кириллицы), kp=-2 (Off), df из --days."""
     q = (query or "").strip()[:499]
     kl = _ddg_kl(lang) or ("ru-ru" if re.search(r"[А-Яа-яЁё]", q) else "wt-wt")
-    p = {"q": q, "kl": kl, "kp": "-1"}
+    p = {"q": q, "kl": kl, "kp": "-2"}
     df = _days_to_ddg_df(days)
     if df:
         p["df"] = df
@@ -638,10 +650,26 @@ def fetch_page_text(url: str, timeout: float = 10.0, ttl: int | None = None) -> 
 
 
 def fetch_ddg(query: str, timeout: float, limit: int, days: int = 0, lang: str = "") -> list[dict]:
-    text = http_get_text(
-        "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode(_ddg_params(query, days, lang)),
-        timeout=timeout,
-    )
+    """DDG HTML: POST с формой/куками как у SearXNG (vqd нужен только для страницы 2+)."""
+    p = _ddg_params(query, days, lang)
+    cookie = [f"kl={p['kl']}"]
+    if p.get("df"):
+        cookie.append("df=" + p["df"])
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": "https://html.duckduckgo.com/",
+        "Origin": "https://html.duckduckgo.com",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-User": "?1",
+        "Cookie": "; ".join(cookie),
+    }
+    form = {"q": p["q"], "b": "", "kl": p["kl"], "kp": p["kp"]}
+    if p.get("df"):
+        form["df"] = p["df"]
+    text = http_get_text("https://html.duckduckgo.com/html/", timeout=timeout,
+                         headers=headers, data=form)
     out = []
     for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', text, re.S):
         href = html.unescape(m.group(1))
@@ -704,11 +732,36 @@ def _seg_text(value) -> str:
     return str(value or "")
 
 
-def fetch_firecrawl(query: str, timeout: float, limit: int) -> list[dict]:
-    """Firecrawl Search (POST /v2/search): ключ FIRECRAWL_API_KEY/firecrawl-key.txt или keyless."""
+def _firecrawl_paper_url(it: dict) -> str:
+    """URL статьи Firecrawl papers → arXiv abs (primaryId/ids) или url."""
+    pid = str(it.get("primaryId") or "")
+    m = re.match(r"arxiv:([0-9.]+)", pid)
+    if m:
+        return "https://arxiv.org/abs/" + m.group(1)
+    ids = it.get("ids")
+    if isinstance(ids, dict):
+        arx = ids.get("arxiv")
+        if isinstance(arx, list) and arx:
+            return "https://arxiv.org/abs/" + str(arx[0])
+        if isinstance(arx, str) and arx:
+            return "https://arxiv.org/abs/" + arx
+    u = str(it.get("url") or "")
+    return u if u.startswith("http") else ""
+
+
+def fetch_firecrawl(query: str, timeout: float, limit: int, intent: str = "", topic: str = "",
+                    days: int = 0) -> list[dict]:
+    """Firecrawl Search (POST /v2/search): web + papers (+ news для news-интента), date из --days."""
     key = read_key("firecrawl-key.txt", ("FIRECRAWL_API_KEY", "FIRECRAWL_KEY"))
-    payload = json.dumps({"query": query, "limit": max(5, min(int(limit), 10)),
-                          "sources": ["web"]}).encode("utf-8")
+    sources = ["web"]
+    if intent == "news":
+        sources.append("news")
+    if topic in ("ai", "search", "hw", "agents", "science"):
+        sources.append("papers")
+    payload_obj = {"query": query, "limit": max(5, min(int(limit), 10)), "sources": sources}
+    if days and days > 0:
+        payload_obj["date"] = {"from": time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))}
+    payload = json.dumps(payload_obj).encode("utf-8")
     headers = {"Content-Type": "application/json", "User-Agent": UA}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -727,8 +780,13 @@ def fetch_firecrawl(query: str, timeout: float, limit: int) -> list[dict]:
         raise RuntimeError(f"Firecrawl HTTP {exc.code}: {body_txt[:100]}") from None
     out = []
     d = data.get("data") if isinstance(data, dict) else None
-    web = d.get("web") if isinstance(d, dict) else (d if isinstance(d, list) else [])
-    for it in web or []:
+    if isinstance(d, dict):
+        web = d.get("web") or []
+        news = d.get("news") or []
+        papers = d.get("papers") or []
+    else:
+        web, news, papers = (d if isinstance(d, list) else []), [], []
+    for it in web:
         if not isinstance(it, dict):
             continue
         url = it.get("url") or ""
@@ -739,13 +797,39 @@ def fetch_firecrawl(query: str, timeout: float, limit: int) -> list[dict]:
         date = it.get("publishedDate") or it.get("published_date") or it.get("date") or ""
         out.append(make_item("firecrawl", len(out) + 1, title, url, sn, date))
         if len(out) >= limit:
+            return out
+    for it in news:
+        if not isinstance(it, dict):
+            continue
+        url = it.get("url") or ""
+        title = it.get("title") or ""
+        if not url.startswith("http") or not title:
+            continue
+        sn = it.get("snippet") or it.get("description") or ""
+        date = it.get("date") or it.get("publishedDate") or ""
+        out.append(make_item("firecrawl", len(out) + 1, title, url, sn, date))
+        if len(out) >= limit:
+            return out
+    for it in papers:
+        if not isinstance(it, dict):
+            continue
+        url = _firecrawl_paper_url(it)
+        title = it.get("title") or ""
+        if not url or not title:
+            continue
+        sn = it.get("abstract") or ""
+        out.append(make_item("firecrawl", len(out) + 1, title, url, sn, ""))
+        if len(out) >= limit:
             break
     return out
 
 
 def fetch_mwmbl(query: str, timeout: float, limit: int) -> list[dict]:
-    """Mwmbl JSON API (бесплатно, без ключа): GET /api/v1/search/?s=..."""
-    url = "https://mwmbl.org/api/v1/search/?s=" + urllib.parse.quote(query)
+    """Mwmbl JSON API (бесплатно, без ключа): GET /api/v1/search/?s=... (s≤100, хвостовой пробел)."""
+    s = (query or "").strip()[:100]
+    if s and not s.endswith(" "):
+        s += " "  # Mwmbl иначе добавляет автодополнения последнего слова
+    url = "https://mwmbl.org/api/v1/search/?s=" + urllib.parse.quote(s)
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
     try:
         with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
@@ -757,9 +841,9 @@ def fetch_mwmbl(query: str, timeout: float, limit: int) -> list[dict]:
         if not isinstance(it, dict):
             continue
         link = it.get("url") or ""
-        title = _seg_text(it.get("title"))
-        if not link.startswith("http") or not title:
+        if not link.startswith("http"):
             continue
+        title = _seg_text(it.get("title")) or link  # пустой title не отбрасываем
         sn = _seg_text(it.get("extract"))
         out.append(make_item("mwmbl", len(out) + 1, title, link, sn))
         if len(out) >= limit:
@@ -801,17 +885,35 @@ def searx_url() -> str:
 
 
 def default_sources() -> str:
-    return ("web,searx,github,hf,hn,wikipedia,stackexchange" if searx_url()
-            else "web,github,hf,hn,wikipedia,stackexchange")
+    parts = ["web"]
+    if searx_url():
+        parts.append("searx")
+    parts += ["github", "hf", "hn"]
+    if rustxng_url():
+        parts.append("rustxng")
+    parts += ["wikipedia", "stackexchange"]
+    return ",".join(parts)
 
 
-def fetch_searx(query: str, timeout: float, limit: int, lang: str = "") -> list[dict]:
-    """Self-hosted SearXNG (JSON API): агрегирует Google/Bing/DDG и др. на нашем сервере."""
+SEARX_EXTRA_ENGINES = (
+    "bing,duckduckgo,brave,mwmbl,wiby,yandex,"
+    "habrahabr,hackernews,huggingface,huggingface datasets,huggingface spaces,"
+    "stackoverflow,mdn,pypi"
+)  # duckduckgo web убран: хрупкий парсер deep_preload_link (parsing error)
+
+
+def fetch_searx(query: str, timeout: float, limit: int, lang: str = "", intent: str = "") -> list[dict]:
+    """Self-hosted SearXNG (JSON API): general + IT-движки; news-интент — категория news."""
     base = searx_url()
     if not base:
         raise RuntimeError("SearXNG не настроен (SEARXNG_URL или searx-url.txt)")
     language = _searx_language(lang) or ("ru-RU" if re.search(r"[А-Яа-яЁё]", query) else "en-US")
-    params = urllib.parse.urlencode({"q": query, "format": "json", "language": language})
+    qparams = {"q": query, "format": "json", "language": language}
+    if intent == "news":
+        qparams["categories"] = "general,news"  # bing/ddg/google news, wikinews + general
+    else:
+        qparams["engines"] = SEARX_EXTRA_ENGINES  # general (bing/brave/ddg/ddg web/yandex/mwmbl/wiby) + it
+    params = urllib.parse.urlencode(qparams)
     req = urllib.request.Request(base + "/search?" + params,
                                  headers={"User-Agent": UA, "Accept": "application/json"})
     with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
@@ -828,8 +930,6 @@ def fetch_searx(query: str, timeout: float, limit: int, lang: str = "") -> list[
         out.append(make_item("searx", len(out) + 1, title, url, sn, date))
         if len(out) >= cap:
             break
-    if not out:
-        raise RuntimeError("SearXNG: 0 результатов")
     return out
 
 
@@ -837,13 +937,27 @@ def rustxng_url() -> str:
     return read_key("rustxng-url.txt", ("METASEARCH_RUSTXNG_URL", "RUSTXNG_URL")).strip().rstrip("/")
 
 
-def fetch_rustxng(query: str, timeout: float, limit: int) -> list[dict]:
-    """Self-hosted RustXNG (профиль standard, 39 движков без ключей): доп. источник."""
+def _rustxng_params(query: str, limit: int, lang: str = "") -> dict:
+    """Параметры RustXNG: staged, timeout_limit 3.0, язык запроса, max_results ≤30."""
+    cap = max(5, min(int(limit), 30))
+    l = (lang or "").strip().lower()
+    if l:
+        l = re.split(r"[-_]", l)[0]
+    elif re.search(r"[А-Яа-яЁё]", query or ""):
+        l = "ru"
+    else:
+        l = "en"
+    return {"q": query, "format": "json", "max_results": cap, "language": l,
+            "strategy": "staged", "timeout_limit": 3.0}
+
+
+def fetch_rustxng(query: str, timeout: float, limit: int, lang: str = "") -> list[dict]:
+    """Self-hosted RustXNG (профиль standard, 41 движок): доп. источник (staged, язык, timeout 3с)."""
     base = rustxng_url()
     if not base:
         raise RuntimeError("RustXNG не настроен (METASEARCH_RUSTXNG_URL или rustxng-url.txt)")
-    cap = max(5, min(int(limit), 20))
-    params = urllib.parse.urlencode({"q": query, "format": "json", "max_results": cap})
+    cap = max(5, min(int(limit), 30))
+    params = urllib.parse.urlencode(_rustxng_params(query, limit, lang))
     req = urllib.request.Request(base + "/search?" + params,
                                  headers={"User-Agent": UA, "Accept": "application/json"})
     with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
@@ -859,8 +973,6 @@ def fetch_rustxng(query: str, timeout: float, limit: int) -> list[dict]:
         out.append(make_item("rustxng", len(out) + 1, title, url, sn, date))
         if len(out) >= cap:
             break
-    if not out:
-        raise RuntimeError("RustXNG: 0 результатов")
     return out
 
 
@@ -872,17 +984,21 @@ def fetch_github(query: str, timeout: float, limit: int, days: int = 0) -> list[
         headers["Authorization"] = "Bearer " + tok
 
     def gh_search(q: str, use_stars: bool = True) -> list[dict]:
-        qq = q
+        base = q.strip()
         quals = []
-        if use_stars and GH_MIN_STARS_DEFAULT > 0 and "stars:" not in qq:
+        if use_stars and GH_MIN_STARS_DEFAULT > 0 and "stars:" not in base:
             quals.append(f"stars:>{GH_MIN_STARS_DEFAULT}")
-        if "archived:" not in qq:
+        if "archived:" not in base:
             quals.append("archived:false")
-        if use_stars and days and days > 0 and "pushed:" not in qq:
+        if use_stars and days and days > 0 and "pushed:" not in base:
             cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))
             quals.append(f"pushed:>{cutoff}")
-        if quals:
-            qq = (qq + " " + " ".join(quals)).strip()
+        if not re.search(r"(?:^|\s)in:", base):
+            quals.append("in:name,description,readme")
+        extra = " ".join(quals)
+        if extra and len(base) + 1 + len(extra) > 256:
+            base = base[:max(0, 256 - 1 - len(extra))].rstrip()  # GitHub: q ≤256 символов
+        qq = (base + " " + extra).strip() if extra else base
         url = (
             "https://api.github.com/search/repositories?q="
             + urllib.parse.quote(qq)
@@ -925,9 +1041,24 @@ def fetch_github(query: str, timeout: float, limit: int, days: int = 0) -> list[
     return out
 
 
-def fetch_hf(query: str, timeout: float, limit: int) -> list[dict]:
-    """Hugging Face: поиск моделей по имени/тегам (официальный API, без ключа).
-    Кандидат остаётся, только если в id или тегах модели есть >=min(2, len(kws)) ключевых слов запроса."""
+_HF_TAG_HINTS = (
+    ("text-to-speech", ("tts", "text-to-speech", "озвучк", "синтез речи", "озвуч")),
+    ("automatic-speech-recognition", ("stt", "asr", "whisper", "распознаван", "расшифровк", "speech-to-text")),
+    ("image-text-to-text", ("ocr", "vlm", "vision-language", "распознаван документ", "распознаван таблиц")),
+    ("text-to-image", ("text-to-image", "diffusion", "генераци изображен")),
+)
+
+
+def _hf_filter(query: str) -> str:
+    q = (query or "").lower()
+    for tag, keys in _HF_TAG_HINTS:
+        if any(k in q for k in keys):
+            return tag
+    return ""
+
+
+def fetch_hf(query: str, timeout: float, limit: int, intent: str = "") -> list[dict]:
+    """Hugging Face: поиск моделей по имени/тегам; filter=pipeline-tag по задаче; news → trendingScore."""
     kws = english_query_keywords(query, 2)
     if not kws:
         return []
@@ -939,12 +1070,14 @@ def fetch_hf(query: str, timeout: float, limit: int) -> list[dict]:
     hf_tok = read_key("hf-token.txt", ("HF_TOKEN",))
     if hf_tok:
         hf_headers["Authorization"] = "Bearer " + hf_tok
+    hf_sort = "trendingScore" if intent == "news" else "downloads"
+    hf_filt = _hf_filter(query)
     for kw in kws:
-        url = (
-            "https://huggingface.co/api/models?search="
-            + urllib.parse.quote(kw)
-            + f"&sort=downloads&direction=-1&limit={max(3, min(int(limit), 6))}"
-        )
+        hfp = {"search": kw, "sort": hf_sort, "direction": "-1",
+               "limit": max(3, min(int(limit), 6))}
+        if hf_filt:
+            hfp["filter"] = hf_filt
+        url = "https://huggingface.co/api/models?" + urllib.parse.urlencode(hfp)
         req = urllib.request.Request(url, headers=hf_headers)
         try:
             with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
@@ -1052,7 +1185,7 @@ def fetch_stackexchange(query: str, timeout: float, limit: int) -> list[dict]:
     """Stack Exchange API: /search/advanced на stackoverflow, filter=withbody (gzip-ответ)."""
     params = urllib.parse.urlencode({
         "order": "desc", "sort": "relevance", "q": query, "site": "stackoverflow",
-        "filter": "withbody", "pagesize": max(3, min(int(limit), 10)), "page": "1",
+        "filter": "withbody", "answers": "1", "pagesize": max(3, min(int(limit), 10)), "page": "1",
     })
     url = "https://api.stackexchange.com/2.3/search/advanced?" + params
     req = urllib.request.Request(url, headers={"User-Agent": "metasearch/0.6 (search tool)",
@@ -1098,8 +1231,9 @@ ENGINE_FETCH = {
 }
 
 
-def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0, lang: str = ""):
-    """Вызвать адаптер с days=/lang=, если он их принимает (monkeypatched 3-арг функции — без них)."""
+def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0,
+                       lang: str = "", intent: str = "", topic: str = ""):
+    """Вызвать адаптер с days=/lang=/intent=/topic=, если он их принимает (3-арг fakes — без них)."""
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -1109,6 +1243,10 @@ def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0
         kwargs["days"] = days
     if "lang" in params and lang:
         kwargs["lang"] = lang
+    if "intent" in params and intent:
+        kwargs["intent"] = intent
+    if "topic" in params and topic:
+        kwargs["topic"] = topic
     if kwargs:
         return fn(query, timeout, limit, **kwargs)
     return fn(query, timeout, limit)
@@ -1444,6 +1582,161 @@ def translate_query_keywords(query: str, timeout: float = 4.0) -> list[str]:
     except Exception:
         pass
     return []
+
+
+# ---------------- Qwen: понимание запроса и короткий ответ (локальная Qwen3-8B) ----------------
+
+QWEN_INTENTS = ("news", "question", "comparison", "local", "general")
+
+
+def _qwen_url() -> str:
+    return os.environ.get("METASEARCH_QWEN_URL", "http://192.168.88.50:8080/v1/chat/completions")
+
+
+def qwen_chat(system: str, user: str, timeout: float = 8.0, max_tokens: int = 200) -> str:
+    """Один запрос к локальной Qwen3-8B (llama.cpp, OpenAI-совместимый /v1/chat/completions)."""
+    body = json.dumps({
+        "model": os.environ.get("METASEARCH_QWEN_MODEL", "qwen3-8b"),
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0.0, "max_tokens": max_tokens,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(_qwen_url(), data=body,
+                                 headers={"Content-Type": "application/json", "User-Agent": UA})
+    with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    return ((choices[0].get("message") or {}).get("content") or "").strip()
+
+
+def qwen_cache_path() -> str:
+    return os.environ.get("METASEARCH_QWEN_CACHE") or os.path.join(
+        os.path.expanduser("~"), ".config", "metasearch", "qwen_understand.json")
+
+
+def _parse_qwen_json(txt: str) -> dict | None:
+    """Разобрать JSON-ответ Qwen о понимании запроса; None при мусоре."""
+    if not txt:
+        return None
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt.strip(), flags=re.S).strip()
+    m = re.search(r"\{.*\}", s, re.S)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    intent = str(obj.get("intent") or "general").strip().lower()
+    if intent not in QWEN_INTENTS:
+        intent = "general"
+
+    def _strlist(v):
+        if isinstance(v, str):
+            v = re.split(r"[,;\n]+", v)
+        if not isinstance(v, list):
+            return []
+        out = []
+        for x in v:
+            t = str(x).strip()[:80]
+            if t and t not in out:
+                out.append(t)
+        return out[:5]
+
+    return {
+        "intent": intent,
+        "corrected": str(obj.get("corrected") or "").strip()[:200],
+        "entities": _strlist(obj.get("entities")),
+        "synonyms": _strlist(obj.get("synonyms")),
+        "en_query": str(obj.get("en_query") or "").strip()[:200],
+    }
+
+
+QWEN_UNDERSTAND_SYSTEM = (
+    "Ты — модуль понимания поискового запроса. По запросу верни ТОЛЬКО JSON без пояснений и markdown: "
+    '{"intent": "news|question|comparison|local|general", "corrected": "исправленный запрос (опечатки/регистр) '
+    'или исходный", "entities": ["сущности: продукт, модель, человек, город"], '
+    '"synonyms": ["2-4 синонима или расширения для поиска"], '
+    '"en_query": "короткий английский перевод запроса для GitHub/HF/HN"}. '
+    "Значения intent: question — запрос спрашивает что/что такое/как/какой/какие/где/кто/почему/зачем/сколько "
+    "или заканчивается знаком вопроса; news — новости, релиз, обновление, запуск, сегодня, свежее; "
+    "comparison — сравнение, «или», vs, лучше, альтернатива, аналоги, топ; "
+    "local — рядом, поблизости, адрес, метро, отзывы, кафе, магазин; "
+    "general — только всё остальное."
+)
+
+
+def qwen_understand(query: str, timeout: float | None = None, use_cache: bool = True) -> dict | None:
+    """Qwen: интент, исправленный запрос, сущности, синонимы, английский вариант. Кэш JSON; None при ошибке."""
+    q = re.sub(r"\s+", " ", (query or "").strip())
+    if not q:
+        return None
+    path = qwen_cache_path()
+    cache = {}
+    if use_cache:
+        try:
+            with io.open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                cache = data
+        except Exception:
+            cache = {}
+        ent = cache.get(q.lower()[:200])
+        if isinstance(ent, dict) and ent.get("intent") in QWEN_INTENTS:
+            return dict(ent)
+    tmo = float(timeout if timeout is not None else (os.environ.get("METASEARCH_QWEN_TIMEOUT", "8") or 8))
+    try:
+        txt = qwen_chat(QWEN_UNDERSTAND_SYSTEM, q, timeout=tmo, max_tokens=220)
+    except Exception:
+        return None
+    res = _parse_qwen_json(txt)
+    if not res:
+        return None
+    if not res["corrected"]:
+        res["corrected"] = q
+    res["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    cache[q.lower()[:200]] = res
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return dict(res)
+
+
+QWEN_ANSWER_SYSTEM = (
+    "Ответь на вопрос кратко (1–2 предложениями), опираясь ТОЛЬКО на фрагменты ниже. "
+    "Не придумывай факты; если фрагменты не отвечают — напиши «В найденном ответа нет». Верни только текст ответа."
+)
+
+
+def qwen_answer(query: str, results: list[dict], timeout: float | None = None,
+                max_results: int = 4) -> str | None:
+    """Короткий ответ Qwen по сниппетам топ-результатов (fallback: None)."""
+    parts = []
+    for i, r in enumerate(results[:max_results], 1):
+        sn = re.sub(r"\s+", " ", r.get("snippet") or "").strip()
+        if not sn:
+            continue
+        parts.append(f"[{i}] {r.get('title') or ''}: {sn[:300]}")
+    if not parts:
+        return None
+    tmo = float(timeout if timeout is not None else (os.environ.get("METASEARCH_QWEN_TIMEOUT", "8") or 8))
+    try:
+        txt = qwen_chat(QWEN_ANSWER_SYSTEM, "Вопрос: " + query + "\n\nФрагменты:\n" + "\n".join(parts),
+                        timeout=tmo, max_tokens=160)
+    except Exception:
+        return None
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:500] or None
 
 
 def english_query_keywords(query: str, maxn: int = 3) -> list[str]:
@@ -1818,8 +2111,13 @@ def parse_sources(value: str | None) -> list[str]:
     """Разобрать --source в список движков (группы web/searx/rustxng/github/hf/hn)."""
     names = [x.strip().lower() for x in re.split(r"[, ]+", value or "") if x.strip()]
     if not names:
-        names = (["web", "searx", "github", "hf", "hn", "wikipedia", "stackexchange"] if searx_url()
-                 else ["web", "github", "hf", "hn", "wikipedia", "stackexchange"])
+        names = ["web"]
+        if searx_url():
+            names.append("searx")
+        names += ["github", "hf", "hn"]
+        if rustxng_url():
+            names.append("rustxng")
+        names += ["wikipedia", "stackexchange"]
     engines: list[str] = []
     for n in names:
         if n in SOURCE_GROUPS:
@@ -2035,7 +2333,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
            rerank_text_depth: int | None = None,
            max_per_host: int = MAX_PER_HOST_DEFAULT,
            cooldown: bool = True, explain: bool = False,
-           tavily_extract: int = 0, fetch_text: int = 0) -> dict:
+           tavily_extract: int = 0, fetch_text: int = 0, qwen: bool = False) -> dict:
     t0 = time.time()
     raw_query = query
     bang_name, bang_rest = parse_bang(raw_query)
@@ -2046,6 +2344,21 @@ def search(query: str, sources: str | None = None, limit: int = 15,
     if bang_name and sources is None:
         sources = BANGS[bang_name]
     intent = detect_intent(query, filters, days)
+    intent["source"] = "heuristic"
+    qinfo = None
+    if qwen:
+        qinfo = qwen_understand(query)
+        if qinfo:
+            corrected = (qinfo.get("corrected") or "").strip()
+            if corrected and corrected != query:
+                query = corrected
+                intent = detect_intent(query, filters, days)
+            qi = qinfo.get("intent") or "general"
+            src = "qwen"
+            if qi == "general" and intent["primary"] != "general":
+                qi = intent["primary"]  # Qwen не распознал интент — оставляем эвристику
+                src = "qwen+heuristic"
+            intent = {"primary": qi, "freshness_boost": 0.25 if qi == "news" else 0.0, "source": src}
     lang = filters.get("lang") or ""
     engines = parse_sources(sources)
     if topic not in TOPICS and topic not in ("any", "raw"):
@@ -2074,7 +2387,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(active)))
         try:
             futs = {pool.submit(_call_engine_fetch, ENGINE_FETCH[e], query, timeout, engine_limit,
-                                days, lang): e for e in active}
+                                days, lang, intent.get("primary", ""), topic): e for e in active}
             done, pending = concurrent.futures.wait(futs, timeout=timeout + 1.0)
             for f in done:
                 e = futs[f]
@@ -2194,12 +2507,15 @@ def search(query: str, sources: str | None = None, limit: int = 15,
     elif tavily_extract and tavily_extract > 0:
         tex = {"ok": False, "error": "Tavily недоступна (нет результата/ошибка источника)"}
     featured = build_featured_answer(results, query) if intent["primary"] == "question" else None
+    qans = qwen_answer(query, results) if (qwen and results and intent["primary"] == "question") else None
     return {
         "query": query,
         "raw_query": raw_query,
         "bang": bang_name,
         "filters": filters,
         "intent": intent,
+        "qwen": qinfo,
+        "qwen_answer": qans,
         "topic": topic,
         "topic_title": (TOPIC_ANY if topic in ("any", "raw") else TOPICS[topic])["title"],
         "elapsed_sec": round(time.time() - t0, 2),
@@ -2240,8 +2556,20 @@ def print_table(report: dict) -> None:
                 bits.append(f"{label}={','.join(v) if isinstance(v, list) else v}")
         print("Операторы: " + ", ".join(bits))
     it = report.get("intent") or {}
-    if it.get("primary") and it["primary"] != "general":
-        print(f"Интент: {it['primary']}" + (" (буст свежести)" if it["primary"] == "news" else ""))
+    if it.get("primary") and (it["primary"] != "general" or it.get("source") == "qwen"):
+        extra = " (буст свежести)" if it["primary"] == "news" else ""
+        src = ", qwen" if it.get("source") == "qwen" else ""
+        print(f"Интент: {it['primary']}{extra}{src}")
+    qr = report.get("qwen")
+    if qr:
+        bits = []
+        if qr.get("corrected") and qr.get("corrected") != report.get("raw_query"):
+            bits.append(f"запрос «{qr['corrected']}»")
+        if qr.get("entities"):
+            bits.append("сущности: " + ", ".join(qr["entities"]))
+        if qr.get("synonyms"):
+            bits.append("синонимы: " + ", ".join(qr["synonyms"]))
+        print("Qwen: " + "; ".join(bits or ["интент " + str(qr.get("intent"))]))
     print(f"Тема: {report['topic_title']}")
     parts = []
     for e, st in report["engines"].items():
@@ -2276,6 +2604,9 @@ def print_table(report: dict) -> None:
     if fa:
         label = "консенсус" if fa.get("confidence") == "consensus" else "один источник"
         print(f"Ответ ({label}, {len(fa.get('sources') or [])} ист.): {fa['text']}")
+    qa = report.get("qwen_answer")
+    if qa:
+        print(f"Qwen-ответ: {qa}")
     print()
     if not report["results"]:
         print("Ничего не найдено.")
@@ -2337,6 +2668,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fetch-text", type=int, default=0, metavar="N",
                    help="прочитать текст топ-N страниц (кэш с TTL или Firecrawl /v2/scrape) и заменить сниппет "
                         "пассажем (по умолчанию 0 — выключено)")
+    p.add_argument("--qwen", action="store_true",
+                   help="понимание запроса локальной Qwen3-8B (интент, исправление опечаток, сущности, синонимы, EN); "
+                        "для вопросов — короткий Qwen-ответ по сниппетам; кэш ~/.config/metasearch/qwen_understand.json")
     p.add_argument("--json", action="store_true", help="вывести JSON")
     p.add_argument("--mark", metavar="URL",
                    help="записать ссылку в журнал полезности (--verdict); поиск не запускается")
@@ -2379,7 +2713,7 @@ def main(argv: list[str] | None = None) -> int:
                         max_per_host=max(0, args.max_per_host),
                         cooldown=args.cooldown, explain=args.explain,
                         tavily_extract=max(0, args.tavily_extract),
-                        fetch_text=max(0, args.fetch_text))
+                        fetch_text=max(0, args.fetch_text), qwen=args.qwen)
     except ValueError as exc:
         msg = str(exc)
         if msg.startswith("topic:"):
