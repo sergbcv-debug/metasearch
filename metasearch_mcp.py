@@ -88,7 +88,7 @@ TOOLS = [
                 },
                 "rerank": {
                     "type": "boolean",
-                    "description": "Переранжировать top-N результатов cross-encoder'ом на сервере (по умолчанию ВЫКЛЮЧЕН; true — включить; 25.12 на живой выдаче портил порядок)",
+                    "description": "Переранжировать top-N результатов cross-encoder'ом на сервере (по умолчанию ВЫКЛЮЧЕН; true — включить; 25.12 на живой выдаче портил порядок; у сервера есть извлечение текста страниц trafilatura для переданных url)",
                 },
             },
             "required": ["query"],
@@ -153,7 +153,10 @@ def format_md(report: dict) -> str:
     rr = report.get("rerank")
     if rr:
         if rr.get("ok"):
-            lines.append(f"Реранк: top-{rr.get('depth')} за {rr.get('ms')} мс (модель {rr.get('model')})")
+            extra = ""
+            if rr.get("text_depth"):
+                extra = f", текст страниц: {rr.get('fetched', 0)}/{rr.get('text_depth')}"
+            lines.append(f"Реранк: top-{rr.get('depth')} за {rr.get('ms')} мс{extra} (модель {rr.get('model')})")
         elif rr.get("error"):
             lines.append(f"Реранк: {rr['error']} — порядок RRF")
     lines.append("")

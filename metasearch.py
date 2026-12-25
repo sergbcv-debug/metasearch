@@ -678,7 +678,7 @@ def translate_query_keywords(query: str, timeout: float = 4.0) -> list[str]:
     key = re.sub(r"\s+", " ", query.strip().lower())[:160]
     if key in cache and isinstance(cache[key], list):
         return cache[key]
-    url = os.environ.get("METASEARCH_QWEN_URL", "http://127.0.0.1:8080/v1/chat/completions")
+    url = os.environ.get("METASEARCH_QWEN_URL", "http://192.168.88.50:8080/v1/chat/completions")
     sys_p = ("Переведи поисковый запрос на английский для поиска репозиториев, моделей и статей. "
              "Верни ТОЛЬКО 3–5 английских ключевых слов через пробел, без пояснений и кавычек.")
     body = json.dumps({"model": os.environ.get("METASEARCH_QWEN_MODEL", "qwen3-8b"),
@@ -809,7 +809,11 @@ def parse_sources(value: str | None) -> list[str]:
 # ---------------- rerank (HTTP-сервис на сервере) ----------------
 
 RERANK_DEPTH_DEFAULT = 20
-RERANK_TIMEOUT_DEFAULT = 4.0
+RERANK_TIMEOUT_DEFAULT = 10.0
+# A/B 25.12 на 28 своих запросах: реранк по тексту top-10 страниц (trafilatura)
+# не лучше реранка по сниппетам (nDCG@10 0,879 против 0,901) и втрое медленнее,
+# поэтому по умолчанию текст не берём; включить: --rerank-text-depth 10.
+RERANK_TEXT_DEPTH_DEFAULT = 0
 
 
 def rerank_url() -> str:
@@ -831,9 +835,13 @@ def rerank_url() -> str:
 
 
 def rerank_results(query: str, results: list[dict], depth: int = RERANK_DEPTH_DEFAULT,
-                   timeout: float = RERANK_TIMEOUT_DEFAULT, url: str | None = None) -> dict:
+                   timeout: float = RERANK_TIMEOUT_DEFAULT, url: str | None = None,
+                   text_depth: int | None = None) -> dict:
     """Переставить top-depth результатов по оценке cross-encoder (POST /rerank).
 
+    Для top-text_depth (по умолчанию 0 — только сниппеты; 10 включает текст
+    страниц через trafilatura на сервере) передаётся url: сервер достаёт текст
+    страницы и оценивает по нему, остальные — по title+snippet.
     При любой ошибке, таймауте или плохом ответе порядок не меняется — откат на RRF.
     Возвращает info-словарь для отчёта (ok/error/depth/ms).
     """
@@ -843,7 +851,17 @@ def rerank_results(query: str, results: list[dict], depth: int = RERANK_DEPTH_DE
     pool = results[:max(1, min(int(depth), len(results)))]
     if len(pool) < 2:
         return {"ok": False, "error": "меньше двух кандидатов", "depth": len(pool)}
-    docs = [{"title": r.get("title") or "", "snippet": r.get("snippet") or ""} for r in pool]
+    if text_depth is None:
+        try:
+            text_depth = int(os.environ.get("METASEARCH_RERANK_TEXT_DEPTH", str(RERANK_TEXT_DEPTH_DEFAULT)))
+        except ValueError:
+            text_depth = RERANK_TEXT_DEPTH_DEFAULT
+    docs = []
+    for i, r in enumerate(pool):
+        d = {"title": r.get("title") or "", "snippet": r.get("snippet") or ""}
+        if i < max(0, text_depth) and r.get("url"):
+            d["url"] = r["url"]
+        docs.append(d)
     body = json.dumps({"query": query, "docs": docs}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url.rstrip("/") + "/rerank", data=body,
                                  headers={"Content-Type": "application/json"})
@@ -873,8 +891,14 @@ def rerank_results(query: str, results: list[dict], depth: int = RERANK_DEPTH_DE
         item["rerank_score"] = round(vals[idx], 4)
         reordered.append(item)
     results[:len(pool)] = reordered
-    return {"ok": True, "model": data.get("model"), "depth": len(pool),
+    info = {"ok": True, "model": data.get("model"), "depth": len(pool),
             "ms": int((time.time() - t0) * 1000), "server_ms": data.get("ms"), "url": url}
+    if isinstance(data.get("fetched"), int):
+        info["fetched"] = data["fetched"]
+        info["text_depth"] = min(max(0, text_depth), len(pool))
+    if isinstance(data.get("total_ms"), int):
+        info["server_total_ms"] = data["total_ms"]
+    return info
 
 
 FEEDBACK_VERDICTS = ("useful", "partial", "junk")
@@ -979,7 +1003,8 @@ def print_feedback_stats(entries: list[dict] | None = None, path: str | None = N
 def search(query: str, sources: str | None = None, limit: int = 15,
            days: int = 0, timeout: float = 12.0, topic: str = "ai",
            rerank: bool | None = None, rerank_depth: int = RERANK_DEPTH_DEFAULT,
-           rerank_timeout: float = RERANK_TIMEOUT_DEFAULT) -> dict:
+           rerank_timeout: float = RERANK_TIMEOUT_DEFAULT,
+           rerank_text_depth: int | None = None) -> dict:
     t0 = time.time()
     engines = parse_sources(sources)
     if topic not in TOPICS and topic not in ("any", "raw"):
@@ -1034,7 +1059,8 @@ def search(query: str, sources: str | None = None, limit: int = 15,
     use_rerank = bool(rerank) if rerank is not None else False
     if use_rerank:
         rerank_info = rerank_results(query, results, depth=rerank_depth,
-                                     timeout=rerank_timeout, url=rurl)
+                                     timeout=rerank_timeout, url=rurl,
+                                     text_depth=rerank_text_depth)
     else:
         rerank_info = {"ok": False, "error": "выключен (по умолчанию; включить --rerank)"} if rurl else None
     results = results[:limit]
@@ -1109,7 +1135,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rerank-depth", type=int, default=RERANK_DEPTH_DEFAULT,
                    help="глубина реранка, результатов (по умолчанию 20)")
     p.add_argument("--rerank-timeout", type=float, default=RERANK_TIMEOUT_DEFAULT,
-                   help="таймаут сервиса реранка, секунд (по умолчанию 4)")
+                   help="таймаут сервиса реранка, секунд (по умолчанию 10)")
+    p.add_argument("--rerank-text-depth", type=int, default=RERANK_TEXT_DEPTH_DEFAULT,
+                   help="для скольких верхних результатов сервер скачивает текст страниц (trafilatura); "
+                        "по умолчанию 0 — только сниппеты (A/B: текст не улучшил выдачу и медленнее)")
     p.add_argument("--json", action="store_true", help="вывести JSON")
     p.add_argument("--mark", metavar="URL",
                    help="записать ссылку в журнал полезности (--verdict); поиск не запускается")
@@ -1147,7 +1176,8 @@ def main(argv: list[str] | None = None) -> int:
                         days=max(0, args.days), timeout=max(1.0, args.timeout),
                         topic=args.topic, rerank=args.rerank,
                         rerank_depth=max(2, args.rerank_depth),
-                        rerank_timeout=max(0.2, args.rerank_timeout))
+                        rerank_timeout=max(0.2, args.rerank_timeout),
+                        rerank_text_depth=max(0, args.rerank_text_depth))
     except ValueError as exc:
         msg = str(exc)
         if msg.startswith("topic:"):

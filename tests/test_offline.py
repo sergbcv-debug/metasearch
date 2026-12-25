@@ -181,6 +181,54 @@ class TestHelpers(unittest.TestCase):
             else:
                 os.environ["METASEARCH_RERANK_URL"] = old
 
+    def test_rerank_sends_url_only_for_top_text_depth(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = {"bodies": []}
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                seen["body"] = body
+                seen["bodies"].append(body)
+                k = len(body["docs"])
+                body = json.dumps({"ok": True, "scores": [0.1] * k, "model": "test-model",
+                                   "ms": 5, "total_ms": 20, "fetched": 2}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = "http://127.0.0.1:%d" % srv.server_address[1]
+            res = [{"title": "T%d" % i, "snippet": "s%d" % i,
+                    "url": "https://example.org/%d" % i} for i in range(12)]
+            info = ms.rerank_results("q", res, depth=12, timeout=2.0, url=url, text_depth=3)
+            self.assertTrue(info["ok"], info)
+            docs = seen["body"]["docs"]
+            self.assertEqual(len(docs), 12)
+            self.assertEqual([("url" in d) for d in docs], [True] * 3 + [False] * 9)
+            self.assertEqual(docs[0]["url"], "https://example.org/0")
+            self.assertEqual(info.get("fetched"), 2)
+            self.assertEqual(info.get("text_depth"), 3)
+            self.assertEqual(info.get("server_total_ms"), 20)
+            # по умолчанию (text_depth=0) url не передаётся — только сниппеты
+            info2 = ms.rerank_results("q", res, depth=5, timeout=2.0, url=url, text_depth=0)
+            self.assertTrue(info2["ok"], info2)
+            self.assertFalse(any("url" in d for d in seen["bodies"][-1]["docs"]))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
