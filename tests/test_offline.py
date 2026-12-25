@@ -153,6 +153,22 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual([x["title"] for x in res], ["A", "B"])
         self.assertNotIn("rerank_score", res[0])
 
+    def test_apply_topic_search_narrow_profile(self):
+        bad = [ms.make_item("bing", 1, "152-audit.ru — Проверка сайта на соответствие 152-ФЗ",
+                            "https://152-audit.ru/", "Проверка сайтов по 152-ФЗ")]
+        kept, dropped = ms.apply_topic(ms.merge_results(bad), "search", "проверка сайта 152-фз")
+        self.assertEqual((len(kept), dropped), (0, 1))
+        good = [ms.make_item("searx", 1, "Полнотекстовый поиск и ранжирование",
+                             "https://example.org/engine", "поисковый движок и ранжирование")]
+        kept2, dropped2 = ms.apply_topic(ms.merge_results(good), "search", "поисковый движок ранжирование")
+        self.assertEqual((len(kept2), dropped2), (1, 0))
+
+    def test_web_result_needs_two_query_terms(self):
+        items = [ms.make_item("searx", 1, "Яндекс — быстрый поиск в интернете", "https://ya.ru/",
+                              "поиск в интернете")]
+        kept, dropped = ms.apply_topic(ms.merge_results(items), "any", "поисковый движок для сайта")
+        self.assertEqual((len(kept), dropped), (0, 1))
+
     def test_rerank_url_from_env(self):
         import os
         old = os.environ.get("METASEARCH_RERANK_URL")

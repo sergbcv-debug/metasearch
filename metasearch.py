@@ -132,9 +132,11 @@ TOPICS = {
             r"retriev\w*|rerank\w*|cross[- ]?encoder|bi[- ]?encoder|bm25|tf[- ]?idf|"
             r"ranking|ranker|embedding\w*|rag|knowledge base|crawler\w*|scrap\w*|scraper\w*|"
             r"inverted index|indexing|query expansion|reciprocal rank fusion|rrf|ndcg|mrr|trec|miracl|beir)\b"
-            r"|поисков\w+|поиск\w*|ранжирован\w+|реранк\w*|переранжир\w*|"
-            r"индекс\w*|краулер\w*|парсер\w* выдачи|выдач\w+|векторн\w+ поиск|семантическ\w+ поиск|"
-            r"полнотекстов\w+ поиск|нейропоиск|эмбеддинг\w*|поисков\w+ запрос\w*"
+            r"|поисков\w+ (?:систем|движк|машин|выдач|запрос|движ)|метапоиск|"
+            r"ранжирован\w+|реранк\w*|переранжир\w*|"
+            r"полнотекстов\w+ поиск|векторн\w+ поиск|семантическ\w+ поиск|"
+            r"поиск\w* по (?:сайт|страниц|документ|коду|базе|знани)|нейропоиск|эмбеддинг\w*|"
+            r"индексац\w+ (?:сайт|документ|страниц)|краулер\w*|парсер\w* выдачи"
         ),
         "domains": (
             "github.com", "huggingface.co", "habr.com", "news.ycombinator.com", "arxiv.org",
@@ -493,7 +495,7 @@ def fetch_github(query: str, timeout: float, limit: int) -> list[dict]:
                                    ("https://github.com/" + fn), " | ".join(extra), pushed))
         return items
 
-    kws = query_keywords(query)
+    kws = english_query_keywords(query)
     used = query
     if re.search(r"[А-Яа-яЁё]", query) and kws:
         used = " ".join(kws[:2])
@@ -504,10 +506,13 @@ def fetch_github(query: str, timeout: float, limit: int) -> list[dict]:
 
 
 def fetch_hf(query: str, timeout: float, limit: int) -> list[dict]:
-    """Hugging Face: поиск моделей по имени/тегам (официальный API, без ключа)."""
-    kws = query_keywords(query, 2)
+    """Hugging Face: поиск моделей по имени/тегам (официальный API, без ключа).
+    Кандидат остаётся, только если в id или тегах модели есть >=min(2, len(kws)) ключевых слов запроса."""
+    kws = english_query_keywords(query, 2)
     if not kws:
         return []
+    kws_low = [k.lower() for k in kws]
+    need = min(2, len(kws_low))
     out: list[dict] = []
     seen = set()
     for kw in kws:
@@ -525,6 +530,11 @@ def fetch_hf(query: str, timeout: float, limit: int) -> list[dict]:
         for m in data if isinstance(data, list) else []:
             mid = m.get("id")
             if not mid or mid in seen:
+                continue
+            tags_low = " ".join(str(t).lower() for t in (m.get("tags") or []))
+            low = mid.lower() + " " + tags_low
+            matched = sum(1 for k in kws_low if k in low)
+            if matched < need:
                 continue
             seen.add(mid)
             tags = ", ".join((m.get("tags") or [])[:5])
@@ -564,7 +574,7 @@ def fetch_hn(query: str, timeout: float, limit: int) -> list[dict]:
                                    h.get("created_at") or ""))
         return items
 
-    kws = query_keywords(query)
+    kws = english_query_keywords(query)
     used = query
     if re.search(r"[А-Яа-яЁё]", query) and kws:
         used = " ".join(kws[:2])
@@ -654,6 +664,69 @@ def host_of(url: str) -> str:
         return ""
 
 
+def translate_query_keywords(query: str, timeout: float = 4.0) -> list[str]:
+    """Перевод русского вопроса в 3–5 английских ключей через локальную Qwen (кэш в query_cache.json)."""
+    if not re.search(r"[А-Яа-яЁё]", query or ""):
+        return []
+    cache_path = os.path.join(CONFIG_DIRS[1] if len(CONFIG_DIRS) > 1 else CONFIG_DIRS[0], "query_cache.json")
+    cache = {}
+    try:
+        if os.path.isfile(cache_path):
+            cache = json.loads(io.open(cache_path, encoding="utf-8").read())
+    except Exception:
+        cache = {}
+    key = re.sub(r"\s+", " ", query.strip().lower())[:160]
+    if key in cache and isinstance(cache[key], list):
+        return cache[key]
+    url = os.environ.get("METASEARCH_QWEN_URL", "http://127.0.0.1:8080/v1/chat/completions")
+    sys_p = ("Переведи поисковый запрос на английский для поиска репозиториев, моделей и статей. "
+             "Верни ТОЛЬКО 3–5 английских ключевых слов через пробел, без пояснений и кавычек.")
+    body = json.dumps({"model": os.environ.get("METASEARCH_QWEN_MODEL", "qwen3-8b"),
+                       "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": query}],
+                       "temperature": 0.0, "max_tokens": 40,
+                       "chat_template_kwargs": {"enable_thinking": False}}, ensure_ascii=False).encode("utf-8")
+    try:
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": UA})
+        with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        txt = (data["choices"][0]["message"].get("content") or "").strip()
+        out = []
+        for t in re.findall(r"[A-Za-z][A-Za-z0-9.+#-]{1,}", txt):
+            tl = t.lower()
+            if tl in STOPWORDS or len(tl) < 2 or tl in out:
+                continue
+            out.append(tl)
+        out = out[:5]
+        if out:
+            cache[key] = out
+            try:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                tmp = cache_path + ".tmp"
+                io.open(tmp, "w", encoding="utf-8").write(json.dumps(cache, ensure_ascii=False))
+                os.replace(tmp, cache_path)
+            except Exception:
+                pass
+            return out
+    except Exception:
+        pass
+    return []
+
+
+def english_query_keywords(query: str, maxn: int = 3) -> list[str]:
+    """Ключи для GitHub/HF/HN: PREFERRED_KW из запроса, иначе перевод русского вопроса локальной Qwen."""
+    kws = query_keywords(query, maxn)
+    if any(t.lower() in PREFERRED_KW for t in kws):
+        return kws
+    tr = translate_query_keywords(query)
+    if tr:
+        out = []
+        for t in tr:
+            if t not in out:
+                out.append(t)
+        return out[:maxn]
+    return kws
+
+
 def query_terms(query: str) -> list[str]:
     """Термины запроса для проверки релевантности веб-результатов (грубый стемминг)."""
     raw = re.findall(r"[A-Za-z0-9][A-Za-z0-9.+_-]{2,}|[А-Яа-яЁё]{4,}", query or "")
@@ -690,7 +763,11 @@ def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[
         text = " ".join((r.get("title") or "", r.get("snippet") or ""))
         tail = text.lower()
         hit = bool(rx.search(text)) if rx else True
-        qhit = any(t in tail for t in terms) if terms else True
+        if terms:
+            t_hits = sum(1 for t in terms if t in tail)
+            qhit = t_hits >= (1 if len(terms) == 1 else 2)
+        else:
+            qhit = True
         # github/hf/hn сами ищут по словам запроса; веб-результатам
         # предпочтительного домена тематическое совпадение всё равно нужно.
         query_engine = any(e in ("github", "hf", "hn") for e in r["engines"])
@@ -953,14 +1030,13 @@ def search(query: str, sources: str | None = None, limit: int = 15,
         results = kept
     results, dropped = apply_topic(results, topic, query)
     rurl = rerank_url()
-    use_rerank = bool(rurl) if rerank is None else bool(rerank)
+    # Реранк по умолчанию выключен (25.12: на живой выдаче портил порядок); включается явно --rerank / rerank=True.
+    use_rerank = bool(rerank) if rerank is not None else False
     if use_rerank:
         rerank_info = rerank_results(query, results, depth=rerank_depth,
                                      timeout=rerank_timeout, url=rurl)
-    elif rurl:
-        rerank_info = {"ok": False, "error": "выключен (--no-rerank)"}
     else:
-        rerank_info = None
+        rerank_info = {"ok": False, "error": "выключен (по умолчанию; включить --rerank)"} if rurl else None
     results = results[:limit]
     for i, r in enumerate(results, 1):
         r["rank"] = i
@@ -1027,9 +1103,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=12.0,
                    help="таймаут на источники, секунд (по умолчанию 12)")
     p.add_argument("--rerank", dest="rerank", action="store_true", default=None,
-                   help="переранжировать top-N результатов cross-encoder'ом (по умолчанию включён, если задан URL)")
+                   help="переранжировать top-N результатов cross-encoder'ом (по умолчанию ВЫКЛЮЧЕН; 25.12 на живой выдаче портил порядок)")
     p.add_argument("--no-rerank", dest="rerank", action="store_false",
-                   help="отключить реранк (порядок RRF)")
+                   help="не переранжировать (так теперь по умолчанию)")
     p.add_argument("--rerank-depth", type=int, default=RERANK_DEPTH_DEFAULT,
                    help="глубина реранка, результатов (по умолчанию 20)")
     p.add_argument("--rerank-timeout", type=float, default=RERANK_TIMEOUT_DEFAULT,
