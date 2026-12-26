@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.9.3"
+VERSION = "0.10.0"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -56,7 +56,9 @@ MAX_BYTES = 500000
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 ENGINES = ("tavily", "ddg", "bing", "searx", "firecrawl", "mwmbl", "bingnews", "rustxng",
-           "github", "hf", "hn", "wikipedia", "stackexchange", "own", "youtube")
+           "github", "hf", "hn", "wikipedia", "stackexchange", "own", "youtube",
+           "openalex", "crossref", "arxiv", "europepmc", "doaj", "internetarchive", "openlibrary",
+           "githubcode", "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube")
 SOURCE_GROUPS = {
     "web": ("tavily", "ddg", "bing", "firecrawl", "mwmbl", "bingnews"),
     "searx": ("searx",),
@@ -68,6 +70,11 @@ SOURCE_GROUPS = {
     "stackexchange": ("stackexchange",),
     "own": ("own",),
     "youtube": ("youtube",),
+    "academic": ("openalex", "crossref", "arxiv", "europepmc", "doaj"),
+    "archive": ("internetarchive", "openlibrary"),
+    "code": ("githubcode", "grepapp"),
+    "packages": ("npm", "crates", "packagist", "dockerhub"),
+    "rutube": ("rutube",),
 }
 TAVILY_SCORE_MIN = 0.5
 GH_MIN_STARS_DEFAULT = int(os.environ.get("METASEARCH_GH_MIN_STARS", "10") or 0)
@@ -95,6 +102,20 @@ SOURCE_WEIGHTS = {
     "stackexchange": 0.90,
     "own": 1.05,
     "youtube": 0.95,
+    "openalex": 1.00,
+    "crossref": 0.95,
+    "arxiv": 1.00,
+    "europepmc": 0.90,
+    "doaj": 0.85,
+    "internetarchive": 0.90,
+    "openlibrary": 0.85,
+    "githubcode": 1.00,
+    "grepapp": 0.90,
+    "npm": 0.90,
+    "crates": 0.90,
+    "packagist": 0.90,
+    "dockerhub": 0.90,
+    "rutube": 0.95,
 }
 CONSENSUS_ALPHA = 0.50
 MAX_PER_HOST_DEFAULT = 3
@@ -1292,6 +1313,337 @@ def fetch_stackexchange(query: str, timeout: float, limit: int) -> list[dict]:
     return out
 
 
+# ---------------- дополнительные JSON-источники (26.12.2026): академия, код, пакеты, видео ----------------
+
+def _json_get(url: str, timeout: float, headers: dict | None = None, opener=None):
+    h = {"Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    txt = http_get_text(url, timeout=timeout, headers=h, opener=opener or NO_PROXY_OPENER)
+    return json.loads(txt)
+
+
+def fetch_openalex(query: str, timeout: float, limit: int) -> list[dict]:
+    """OpenAlex (JSON, без ключа): научные работы; вежливый пул, METASEARCH_CONTACT для mailto."""
+    n = max(3, min(int(limit) * 2, 10))
+    params = {"search": query, "per-page": n,
+              "select": "id,title,doi,publication_date,publication_year,cited_by_count,authorships,primary_location"}
+    contact = (os.environ.get("METASEARCH_CONTACT") or "").strip()
+    if contact:
+        params["mailto"] = contact
+    d = _json_get("https://api.openalex.org/works?" + urllib.parse.urlencode(params), timeout)
+    out = []
+    for w in (d.get("results") or []):
+        title = (w.get("title") or "").strip()
+        url = w.get("doi") or ""
+        if not url:
+            loc = (w.get("primary_location") or {}).get("landing_page_url") or ""
+            url = loc or (w.get("id") or "")
+        if not title or not url:
+            continue
+        auth = ", ".join(((a.get("author") or {}).get("display_name") or "")
+                         for a in (w.get("authorships") or [])[:2]).strip(", ")
+        sn = ("%s · %s · цитирований %s" % (auth, w.get("publication_year") or "",
+                                            w.get("cited_by_count") or 0)).strip(" ·")
+        out.append(make_item("openalex", len(out) + 1, title, url, sn, w.get("publication_date") or ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_crossref(query: str, timeout: float, limit: int) -> list[dict]:
+    """Crossref REST (JSON, без ключа): метаданные статей по DOI; отвечает медленно (до ~12 с)."""
+    n = max(3, min(int(limit) * 2, 10))
+    params = {"query": query, "rows": n, "select": "DOI,title,issued,container-title,author"}
+    d = _json_get("https://api.crossref.org/works?" + urllib.parse.urlencode(params),
+                  max(float(timeout), 4.0))
+    out = []
+    for w in ((d.get("message") or {}).get("items") or []):
+        titles = w.get("title") or []
+        title = (titles[0] if titles else "").strip()
+        doi = w.get("DOI") or ""
+        if not title or not doi:
+            continue
+        date = ""
+        try:
+            dp = ((w.get("issued") or {}).get("date-parts") or [[None]])[0]
+            if dp and dp[0]:
+                date = "%04d-%02d-%02d" % (int(dp[0]), int(dp[1]) if len(dp) > 1 else 1,
+                                           int(dp[2]) if len(dp) > 2 else 1)
+        except Exception:
+            date = ""
+        cont = (w.get("container-title") or [""])[0]
+        out.append(make_item("crossref", len(out) + 1, title, "https://doi.org/" + doi, cont or "", date))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_arxiv(query: str, timeout: float, limit: int) -> list[dict]:
+    """arXiv API (Atom XML, без ключа): препринты; запрос all:<слова>."""
+    n = max(3, min(int(limit) * 2, 10))
+    sq = 'all:"%s"' % query.replace('"', " ").strip()
+    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(
+        {"search_query": sq, "max_results": n, "sortBy": "relevance"})
+    txt = http_get_text(url, timeout=timeout, headers={"Accept": "application/atom+xml"},
+                        opener=NO_PROXY_OPENER)
+    root = ET.fromstring(txt)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    out = []
+    for e in root.findall("a:entry", ns):
+        title = " ".join((e.findtext("a:title", "", ns) or "").split())
+        link = ""
+        for l in e.findall("a:link", ns):
+            if l.get("rel") == "alternate" or l.get("type") == "text/html":
+                link = l.get("href") or link
+        if not link:
+            link = (e.findtext("a:id", "", ns) or "").strip()
+        if not title or not link:
+            continue
+        sn = " ".join((e.findtext("a:summary", "", ns) or "").split())[:280]
+        out.append(make_item("arxiv", len(out) + 1, title, link, sn,
+                             e.findtext("a:published", "", ns) or ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_europepmc(query: str, timeout: float, limit: int) -> list[dict]:
+    """Europe PMC REST (JSON, без ключа): биомедстатьи."""
+    n = max(3, min(int(limit) * 2, 10))
+    params = {"query": query, "format": "json", "pageSize": n}
+    d = _json_get("https://www.ebi.ac.uk/europepmc/webservices/rest/search?" + urllib.parse.urlencode(params), timeout)
+    out = []
+    for w in ((d.get("resultList") or {}).get("result") or []):
+        title = (w.get("title") or "").strip()
+        if not title:
+            continue
+        ident = w.get("id") or ""
+        src = w.get("source") or "MED"
+        link = ("https://doi.org/" + w["doi"]) if w.get("doi") else ("https://europepmc.org/article/%s/%s" % (src, ident))
+        sn = w.get("abstractText") or (w.get("journalTitle") or "")
+        date = w.get("firstPublicationDate") or w.get("pubYear") or ""
+        out.append(make_item("europepmc", len(out) + 1, title, link, sn, date))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_doaj(query: str, timeout: float, limit: int) -> list[dict]:
+    """DOAJ API (JSON, без ключа): open-access журналы и статьи."""
+    n = max(3, min(int(limit) * 2, 10))
+    url = ("https://doaj.org/api/search/articles/" + urllib.parse.quote(query) + "?"
+           + urllib.parse.urlencode({"pageSize": n}))
+    d = _json_get(url, timeout)
+    out = []
+    for r in (d.get("results") or []):
+        b = r.get("bibjson") or {}
+        title = (b.get("title") or "").strip()
+        if not title:
+            continue
+        link = ""
+        for lk in (b.get("link") or []):
+            if lk.get("url"):
+                link = lk["url"]
+                break
+        if not link:
+            for ide in (b.get("identifier") or []):
+                if (ide.get("type") or "").lower() == "doi" and ide.get("id"):
+                    link = "https://doi.org/" + ide["id"]
+                    break
+        if not link:
+            continue
+        jr = ((b.get("journal") or {}).get("title") or "")
+        yr = b.get("year") or ""
+        sn = (jr + " · " if jr else "") + (b.get("abstract") or "")[:220]
+        out.append(make_item("doaj", len(out) + 1, title, link, sn, (yr + "-01-01") if yr else ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_internetarchive(query: str, timeout: float, limit: int) -> list[dict]:
+    """Internet Archive advancedsearch (JSON, без ключа): книги/медиа/архив."""
+    n = max(3, min(int(limit) * 2, 10))
+    params = [("q", query), ("rows", str(n)), ("output", "json"), ("fl[]", "identifier"),
+              ("fl[]", "title"), ("fl[]", "mediatype"), ("fl[]", "year")]
+    d = _json_get("https://archive.org/advancedsearch.php?" + urllib.parse.urlencode(params), timeout)
+    out = []
+    for w in ((d.get("response") or {}).get("docs") or []):
+        ident = w.get("identifier") or ""
+        if not ident:
+            continue
+        title = w.get("title") or ident
+        if isinstance(title, list):
+            title = title[0] if title else ident
+        sn = " · ".join(str(x) for x in (w.get("mediatype"), w.get("year")) if x)
+        yr = str(w.get("year") or "")
+        out.append(make_item("internetarchive", len(out) + 1, title,
+                             "https://archive.org/details/" + ident, sn,
+                             (yr + "-01-01") if yr.isdigit() else ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_openlibrary(query: str, timeout: float, limit: int) -> list[dict]:
+    """Open Library Search (JSON, без ключа): книги."""
+    n = max(3, min(int(limit) * 2, 10))
+    d = _json_get("https://openlibrary.org/search.json?" + urllib.parse.urlencode({"q": query, "limit": n}), timeout)
+    out = []
+    for w in (d.get("docs") or []):
+        title = (w.get("title") or "").strip()
+        key = w.get("key") or ""
+        if not title or not key:
+            continue
+        auth = ", ".join((w.get("author_name") or [])[:2])
+        yr = w.get("first_publish_year") or ""
+        sn = " · ".join(x for x in (auth, str(yr) if yr else "") if x)
+        out.append(make_item("openlibrary", len(out) + 1, title, "https://openlibrary.org" + key, sn,
+                             ("%s-01-01" % yr) if yr else ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_githubcode(query: str, timeout: float, limit: int) -> list[dict]:
+    """GitHub Code Search API (нужен токен; 10 запросов/мин): поиск по коду."""
+    tok = read_key("github-token.txt", ("GITHUB_TOKEN", "GH_TOKEN"))
+    if not tok:
+        raise RuntimeError("GitHub code: нужен токен")
+    n = max(3, min(int(limit) * 2, 10))
+    url = "https://api.github.com/search/code?" + urllib.parse.urlencode({"q": query[:256], "per_page": n})
+    hdr = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + tok}
+    try:
+        d = _json_get(url, timeout, headers=hdr)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError("GitHub code HTTP %s" % exc.code) from None
+    out = []
+    for it in (d.get("items") or []):
+        repo = ((it.get("repository") or {}).get("full_name") or "")
+        path = it.get("path") or ""
+        html_url = it.get("html_url") or ""
+        if not html_url:
+            continue
+        out.append(make_item("githubcode", len(out) + 1, "%s:%s" % (repo, path), html_url, "код · %s" % repo, ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_grepapp(query: str, timeout: float, limit: int) -> list[dict]:
+    """grep.app API (JSON, без ключа): поиск по коду GitHub-репозиториев."""
+    d = _json_get("https://grep.app/api/search?" + urllib.parse.urlencode({"q": query}),
+                  max(float(timeout), 6.0))
+    hits = ((d.get("hits") or {}).get("hits") or [])
+    out = []
+    for it in hits:
+        repo = it.get("repo") or ""
+        if isinstance(repo, dict):
+            repo = repo.get("raw") or repo.get("name") or ""
+        path = it.get("path") or ""
+        if isinstance(path, dict):
+            path = path.get("raw") or path.get("name") or ""
+        content = it.get("content") or ""
+        if isinstance(content, dict):
+            content = content.get("snippet") or ""
+        if not repo or not path:
+            continue
+        url = "https://github.com/%s/blob/HEAD/%s" % (repo, path)
+        out.append(make_item("grepapp", len(out) + 1, "%s:%s" % (repo, path), url, strip_tags(str(content))[:240], ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_npm(query: str, timeout: float, limit: int) -> list[dict]:
+    """npm registry search (JSON, без ключа)."""
+    n = max(3, min(int(limit) * 2, 10))
+    d = _json_get("https://registry.npmjs.org/-/v1/search?" + urllib.parse.urlencode({"text": query, "size": n}), timeout)
+    out = []
+    for it in (d.get("objects") or []):
+        p = it.get("package") or {}
+        name = p.get("name") or ""
+        if not name:
+            continue
+        link = ((p.get("links") or {}).get("npm") or ("https://www.npmjs.com/package/" + name))
+        ver = p.get("version") or ""
+        sn = ("v%s · " % ver if ver else "") + (p.get("description") or "")
+        out.append(make_item("npm", len(out) + 1, name, link, sn, p.get("date") or ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_crates(query: str, timeout: float, limit: int) -> list[dict]:
+    """crates.io API (JSON, без ключа)."""
+    n = max(3, min(int(limit) * 2, 10))
+    d = _json_get("https://crates.io/api/v1/crates?" + urllib.parse.urlencode({"q": query, "per_page": n}), timeout)
+    out = []
+    for c in (d.get("crates") or []):
+        name = c.get("name") or ""
+        if not name:
+            continue
+        sn = ("v%s · %s · загрузок %s" % (c.get("max_version") or "", c.get("description") or "", c.get("downloads") or 0)).strip(" ·")
+        out.append(make_item("crates", len(out) + 1, name, "https://crates.io/crates/" + name, sn, c.get("updated_at") or ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_packagist(query: str, timeout: float, limit: int) -> list[dict]:
+    """Packagist search (JSON, без ключа)."""
+    d = _json_get("https://packagist.org/search.json?" + urllib.parse.urlencode({"q": query}), timeout)
+    out = []
+    for it in (d.get("results") or []):
+        name = it.get("name") or ""
+        if not name:
+            continue
+        sn = ((it.get("description") or "") + ((" · загрузок %s" % it["downloads"]) if it.get("downloads") else "")).strip(" ·")
+        out.append(make_item("packagist", len(out) + 1, name, "https://packagist.org/packages/" + name, sn, ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_dockerhub(query: str, timeout: float, limit: int) -> list[dict]:
+    """Docker Hub search API (JSON, без ключа)."""
+    n = max(3, min(int(limit) * 2, 10))
+    d = _json_get("https://hub.docker.com/v2/search/repositories/?" + urllib.parse.urlencode({"query": query, "page_size": n}), timeout)
+    out = []
+    for it in (d.get("results") or []):
+        name = it.get("repo_name") or ""
+        if not name:
+            continue
+        sn = "%s · ★ %s · pulls %s" % (it.get("short_description") or "", it.get("star_count") or 0, it.get("pull_count") or 0)
+        out.append(make_item("dockerhub", len(out) + 1, name, "https://hub.docker.com/r/" + name, sn, ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_rutube(query: str, timeout: float, limit: int) -> list[dict]:
+    """Rutube API (JSON, без ключа, из РФ): видео."""
+    n = max(3, min(int(limit) * 2, 10))
+    d = _json_get("https://rutube.ru/api/search/video/?" + urllib.parse.urlencode({"query": query, "limit": n}), timeout)
+    out = []
+    for it in (d.get("results") or []):
+        link = it.get("video_url") or ""
+        title = (it.get("title") or "").strip()
+        if not link or not title:
+            continue
+        try:
+            dur = int(it.get("duration") or 0)
+        except Exception:
+            dur = 0
+        auth = ((it.get("author") or {}).get("name") or "")
+        sn = ("Rutube · %s" % auth) + ((" · %d:%02d" % (dur // 60, dur % 60)) if dur else "")
+        out.append(make_item("rutube", len(out) + 1, title, link, sn, it.get("created_ts") or ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
 # ---------------- свой индекс (ownindex) и YouTube ----------------
 
 def _own_fts_query(query: str) -> str:
@@ -1490,6 +1842,20 @@ ENGINE_FETCH = {
     "stackexchange": fetch_stackexchange,
     "own": fetch_own,
     "youtube": fetch_youtube,
+    "openalex": fetch_openalex,
+    "crossref": fetch_crossref,
+    "arxiv": fetch_arxiv,
+    "europepmc": fetch_europepmc,
+    "doaj": fetch_doaj,
+    "internetarchive": fetch_internetarchive,
+    "openlibrary": fetch_openlibrary,
+    "githubcode": fetch_githubcode,
+    "grepapp": fetch_grepapp,
+    "npm": fetch_npm,
+    "crates": fetch_crates,
+    "packagist": fetch_packagist,
+    "dockerhub": fetch_dockerhub,
+    "rutube": fetch_rutube,
 }
 
 
@@ -2098,6 +2464,8 @@ BANGS = {
     "wiki": "wikipedia", "wikipedia": "wikipedia",
     "so": "stackexchange", "stackexchange": "stackexchange",
     "own": "own", "yt": "youtube", "youtube": "youtube",
+    "acad": "academic", "academic": "academic", "arch": "archive", "archive": "archive",
+    "code": "code", "pkg": "packages", "packages": "packages", "rt": "rutube", "rutube": "rutube",
 }
 
 
@@ -2402,7 +2770,10 @@ def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[
             qhit = True
         # github/hf/hn сами ищут по словам запроса; веб-результатам
         # предпочтительного домена тематическое совпадение всё равно нужно.
-        query_engine = any(e in ("github", "hf", "hn", "own", "youtube") for e in r["engines"])
+        query_engine = any(e in ("github", "hf", "hn", "own", "youtube", "openalex", "crossref", "arxiv",
+                                 "europepmc", "doaj", "internetarchive", "openlibrary", "githubcode",
+                                 "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube")
+                           for e in r["engines"])
         if rx and not hit and not (pref_domain and query_engine):
             dropped += 1
             continue
@@ -2948,10 +3319,13 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="metasearch",
         description="Единый метапоиск по интернету: web (Tavily/DDG/Bing/Firecrawl/Mwmbl/BingNews), SearXNG, RustXNG, "
-                    "GitHub, HF, HN, Wikipedia, StackExchange, свой индекс own (SQLite FTS5), YouTube; журнал полезности ссылок.",
+                    "GitHub, HF, HN, Wikipedia, StackExchange, свой индекс own (SQLite FTS5), YouTube, "
+                    "академия (OpenAlex/Crossref/arXiv/Europe PMC/DOAJ), код/пакеты (GitHub code/grep.app/npm/crates/Packagist/"
+                    "Docker Hub), архив (Internet Archive/Open Library), Rutube; журнал полезности ссылок.",
         epilog=(
             "Операторы запроса: site: -site: filetype: intitle: inurl: after: before: date:> lang:; "
-            "bangs: !gh !hf !hn !sx !ddg !bing !tx !rx !wiki !so !own !yt !w.\n"
+            "bangs: !gh !hf !hn !sx !ddg !bing !tx !rx !wiki !so !own !yt !acad !arch !code !pkg !rt !w; "
+            "группы --source: academic (академия), archive, code, packages, rutube, own, youtube.\n"
             "Переменные окружения:\n"
             "  METASEARCH_TAVILY_DEPTH=basic|fast|ultra-fast|advanced; METASEARCH_TAVILY_EXCLUDE=домены (через запятую)\n"
             "  METASEARCH_FIRECRAWL_CATEGORIES=research,pdf,developer,gov; METASEARCH_FIRECRAWL_EXCLUDE=домены\n"

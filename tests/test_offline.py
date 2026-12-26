@@ -1551,6 +1551,17 @@ class TestOwnAndYouTube(unittest.TestCase):
         self.assertIn("машин*", q2)
         self.assertEqual(ms._own_fts_query(""), "")
 
+    def test_new_groups_and_bangs(self):
+        self.assertEqual(ms.parse_sources("academic"),
+                         ["openalex", "crossref", "arxiv", "europepmc", "doaj"])
+        self.assertEqual(ms.parse_sources("code"), ["githubcode", "grepapp"])
+        self.assertEqual(ms.parse_sources("packages"), ["npm", "crates", "packagist", "dockerhub"])
+        self.assertEqual(ms.parse_bang("!acad rag"), ("academic", "rag"))
+        self.assertEqual(ms.parse_bang("!rt searxng"), ("rutube", "searxng"))
+        for e in ("openalex", "crossref", "arxiv", "europepmc", "doaj", "internetarchive", "openlibrary",
+                  "githubcode", "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube"):
+            self.assertIn(e, ms.ENGINE_FETCH)
+
     def test_translate_own_skips_non_cyrillic(self):
         self.assertEqual(ms.translate_query_keywords_own("search syntax"), [])
 
