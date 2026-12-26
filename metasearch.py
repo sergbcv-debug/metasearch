@@ -36,7 +36,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.14.0"
+VERSION = "0.14.1"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -3511,7 +3511,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
            rerank_timeout: float = RERANK_TIMEOUT_DEFAULT,
            rerank_text_depth: int | None = None,
            own_rerank: bool = False, own_hybrid: bool | None = None, native_alpha: float | None = None,
-           staged: bool = True, authority: bool = True,
+           staged: bool = True, authority: bool = False,
            max_per_host: int = MAX_PER_HOST_DEFAULT,
            cooldown: bool = True, explain: bool = False,
            tavily_extract: int = 0, fetch_text: int = 0, qwen: bool = False) -> dict:
@@ -3897,8 +3897,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-staged", dest="staged", action="store_false", default=True,
                    help="не откладывать медленные источники (crossref/youtube/packagist/grepapp/internetarchive) "
                         "во вторую волну; по умолчанию staged: они запускаются, только если быстрых < limit")
-    p.add_argument("--no-authority", dest="authority", action="store_false", default=True,
-                   help="выключить authority-приор доменов (docs.*/github/arxiv выше, форумы ниже)")
+    p.add_argument("--authority", dest="authority", action="store_true", default=False,
+                   help="authority-приор доменов (docs.*/github/arxiv выше, форумы ниже); по умолчанию ВЫКЛ — "
+                        "A/B на fusion_eval: nDCG@10 0.825→0.781 в минус")
     p.add_argument("--max-per-host", type=int, default=MAX_PER_HOST_DEFAULT,
                    help="не больше N результатов на сайт, лишние — вниз (по умолчанию 3; 0 — выключить)")
     p.add_argument("--no-cooldown", dest="cooldown", action="store_false", default=True,
