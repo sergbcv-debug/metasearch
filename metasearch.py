@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1298,7 +1298,7 @@ def _own_fts_query(query: str) -> str:
     """Запрос к FTS5 ownindex: фразы в кавычках + слова с префиксами для словоформ."""
     phrases = re.findall(r'"([^"]+)"', query or "")
     rest = re.sub(r'"[^"]+"', " ", query or "")
-    words = [w.lower() for w in re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", rest) if len(w) > 1]
+    words = [w.lower() for w in re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", rest) if len(w) > 2]
     groups = []
     for ph in phrases:
         ph = " ".join(re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", ph.lower()))
@@ -1337,27 +1337,49 @@ def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
             return []
 
     try:
-        rows = _run_own(q) or _run_own(" OR ".join(g.strip("()") for g in q.split(" AND ")))
-        if not rows and re.search(r"[А-Яа-яЁё]", query or ""):
-            # русский запрос к англ. корпусу: переводим ключи через Qwen (кэш query_cache.json)
+        native_and = list(_run_own(q))
+        extra = []
+        if re.search(r"[А-Яа-яёЁ]", query or ""):
+            # русский запрос: строгий русский поиск + англ. ключи Qwen (кэш query_cache.json);
+            # англ. часть — OR по ключам: BM25 сам поднимает документы, где совпало больше слов
             kws = translate_query_keywords(query)
             if kws:
-                q2 = _own_fts_query(" ".join(kws[:4]))
-                rows = _run_own(q2) or _run_own(" OR ".join(g.strip("()") for g in q2.split(" AND ")))
+                q2 = " OR ".join(g.strip("()") for g in _own_fts_query(" ".join(kws)).split(" AND "))
+                extra = list(_run_own(q2))
+        merged = []
+        if native_and or extra:
+            # bm25 из разных запросов несравним — нормируем каждую часть на её максимум
+            for weight, part in ((1.0, native_and), (0.95, extra)):
+                if not part:
+                    continue
+                mx = max(-float(r["rank"]) for r in part) or 1.0
+                for r in part:
+                    merged.append((weight * (-float(r["rank"])) / mx, r))
+            merged.sort(key=lambda x: x[0], reverse=True)
+        if not merged:
+            fb = list(_run_own(" OR ".join(g.strip("()") for g in q.split(" AND "))))
+            mx = max((-float(r["rank"]) for r in fb), default=1.0) or 1.0
+            merged = [((-float(r["rank"])) / mx, r) for r in fb]
     finally:
         con.close()
     now = time.time()
     scored = []
-    for r in rows:
+    for norm, r in merged:
         age = max(0.0, (now - (r["fetched_at"] or now)) / 86400.0)
         fresh = 1.15 if age <= 14 else (1.05 if age <= 90 else 1.0)
         date = time.strftime("%Y-%m-%d", time.localtime(r["fetched_at"] or now))
-        scored.append(((-float(r["rank"])) * fresh, date, r))
+        scored.append((norm * fresh, date, r))
     scored.sort(key=lambda x: x[0], reverse=True)
     out = []
-    for score, date, r in scored[:limit]:
+    seen_urls = set()
+    for score, date, r in scored:
+        if r["url"] in seen_urls:
+            continue
+        seen_urls.add(r["url"])
         sn = " ".join((r["snip"] or "").split())
         out.append(make_item("own", len(out) + 1, r["title"] or r["url"], r["url"], sn, date))
+        if len(out) >= limit:
+            break
     return out
 
 
