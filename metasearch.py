@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -87,7 +87,14 @@ DEFAULT_SOURCES = "web,github,hf,hn"  # без searx; при настроенн�
 # ---------------- механика ранжирования (25.12.2026) ----------------
 # DDG отдаёт ссылки в основном из Bing — считаем их одним кластером (один голос,
 # лучший ранг), чтобы не задваивать. Веса источников — в взвешенном RRF.
-SOURCE_CLUSTERS = {"ddg": "bing_cluster", "bing": "bing_cluster", "bingnews": "bing_cluster"}
+SOURCE_CLUSTERS = {"ddg": "bing_cluster", "bing": "bing_cluster", "bingnews": "bing_cluster",
+                   "duckduckgo": "bing_cluster"}
+# мусорные служебные ссылки в выдаче (Яндекс через SearXNG и т.п.)
+JUNK_URL_RX = re.compile(r"yandex\.ru/(?:genanswer|ecom_group)|_fake_|/fake_|yabs\.yandex|an\.yandex", re.I)
+
+
+def is_junk_url(url: str) -> bool:
+    return bool(JUNK_URL_RX.search(url or ""))
 SOURCE_WEIGHTS = {
     "tavily": 1.20,
     "bing_cluster": 1.00,
@@ -1934,6 +1941,8 @@ def title_dice(a: str, b: str) -> float:
 
 
 def _cluster_of(engine: str) -> str:
+    if engine.startswith("sx:"):
+        engine = engine[3:]  # sx:duckduckgo -> duckduckgo (тот же движок, не отдельный голос)
     return SOURCE_CLUSTERS.get(engine, engine)
 
 
@@ -1976,6 +1985,8 @@ def merge_results(items: list[dict], k: int = 60) -> list[dict]:
     """
     merged: dict[str, dict] = {}
     for it in sorted(items, key=lambda x: (ENGINE_ORDER.get(x["engine"], 99), x["rank"])):
+        if is_junk_url(it.get("url")):
+            continue
         key = canonical_url(it["url"])
         cur = merged.get(key)
         if cur is None:

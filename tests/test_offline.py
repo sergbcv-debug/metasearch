@@ -1562,6 +1562,19 @@ class TestOwnAndYouTube(unittest.TestCase):
                   "githubcode", "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube"):
             self.assertIn(e, ms.ENGINE_FETCH)
 
+    def test_is_junk_url(self):
+        self.assertTrue(ms.is_junk_url("http://yandex.ru/genanswer_fake_BSA"))
+        self.assertTrue(ms.is_junk_url("http://yandex.ru/ecom_group_encyclopedia?from=upper"))
+        self.assertFalse(ms.is_junk_url("https://yandex.ru/support/marketplace/ru/tutorials/search"))
+        self.assertFalse(ms.is_junk_url("https://ru.wikipedia.org/wiki/Поисковая_система"))
+
+    def test_cluster_of_sx_engines(self):
+        self.assertEqual(ms._cluster_of("ddg"), "bing_cluster")
+        self.assertEqual(ms._cluster_of("sx:duckduckgo"), "bing_cluster")
+        self.assertEqual(ms._cluster_of("sx:bing"), "bing_cluster")
+        self.assertEqual(ms._cluster_of("sx:openalex"), "openalex")
+        self.assertEqual(ms._cluster_of("sx:yandex"), "yandex")
+
     def test_translate_own_skips_non_cyrillic(self):
         self.assertEqual(ms.translate_query_keywords_own("search syntax"), [])
 
