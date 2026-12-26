@@ -1551,6 +1551,9 @@ class TestOwnAndYouTube(unittest.TestCase):
         self.assertIn("машин*", q2)
         self.assertEqual(ms._own_fts_query(""), "")
 
+    def test_translate_own_skips_non_cyrillic(self):
+        self.assertEqual(ms.translate_query_keywords_own("search syntax"), [])
+
     def test_own_youtube_parse_and_bangs(self):
         self.assertEqual(ms.parse_sources("own"), ["own"])
         self.assertEqual(ms.parse_sources("youtube"), ["youtube"])

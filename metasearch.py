@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1342,7 +1342,7 @@ def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
         if re.search(r"[А-Яа-яёЁ]", query or ""):
             # русский запрос: строгий русский поиск + англ. ключи Qwen (кэш query_cache.json);
             # англ. часть — OR по ключам: BM25 сам поднимает документы, где совпало больше слов
-            kws = translate_query_keywords(query)
+            kws = translate_query_keywords_own(query)
             if kws:
                 q2 = " OR ".join(g.strip("()") for g in _own_fts_query(" ".join(kws)).split(" AND "))
                 extra = list(_run_own(q2))
@@ -1837,6 +1837,57 @@ def translate_query_keywords(query: str, timeout: float = 4.0) -> list[str]:
                 os.makedirs(os.path.dirname(cache_path), exist_ok=True)
                 tmp = cache_path + ".tmp"
                 io.open(tmp, "w", encoding="utf-8").write(json.dumps(cache, ensure_ascii=False))
+                os.replace(tmp, cache_path)
+            except Exception:
+                pass
+            return out
+    except Exception:
+        pass
+    return []
+
+
+def translate_query_keywords_own(query: str, timeout: float = 4.0) -> list[str]:
+    """Перевод русского запроса в 2–4 англ. ключа для своего индекса (кэш own_query_cache.json)."""
+    if not re.search(r"[А-Яа-яЁё]", query or ""):
+        return []
+    cache_path = os.path.join(CONFIG_DIRS[1] if len(CONFIG_DIRS) > 1 else CONFIG_DIRS[0], "own_query_cache.json")
+    cache = {}
+    try:
+        if os.path.isfile(cache_path):
+            with io.open(cache_path, encoding="utf-8") as fh:
+                cache = json.loads(fh.read())
+    except Exception:
+        cache = {}
+    key = re.sub(r"\s+", " ", query.strip().lower())[:160]
+    if key in cache and isinstance(cache[key], list):
+        return cache[key]
+    url = _qwen_url()
+    sys_p = ("Переведи поисковый запрос на английский для поиска по технической документации. "
+             "Верни ТОЛЬКО 2–4 английских ключевых слова через пробел, без пояснений и кавычек. "
+             "Названия продуктов и технические термины оставляй как есть. Не добавляй слов, которых нет в запросе.")
+    body = json.dumps({"model": os.environ.get("METASEARCH_QWEN_MODEL", "qwen3-8b"),
+                       "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": query}],
+                       "temperature": 0.0, "max_tokens": 40,
+                       "chat_template_kwargs": {"enable_thinking": False}}, ensure_ascii=False).encode("utf-8")
+    try:
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": UA})
+        with NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        txt = (data["choices"][0]["message"].get("content") or "").strip()
+        out = []
+        for t in re.findall(r"[A-Za-z][A-Za-z0-9.+#-]{1,}", txt):
+            tl = t.lower()
+            if tl in STOPWORDS or len(tl) < 2 or tl in out:
+                continue
+            out.append(tl)
+        out = out[:5]
+        if out:
+            cache[key] = out
+            try:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                tmp = cache_path + ".tmp"
+                with io.open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(cache, ensure_ascii=False))
                 os.replace(tmp, cache_path)
             except Exception:
                 pass
