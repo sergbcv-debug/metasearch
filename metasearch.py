@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.10.5"
+VERSION = "0.11.0"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -128,6 +128,23 @@ CONSENSUS_ALPHA = 0.50
 # DBSF-бонус по native_score (OpenAlex цитаты, npm score, GitHub звёзды, загрузки crates/HF/…):
 # score = RRF * consensus + alpha * DBSF-нормировка; 0 — чистый RRF.
 NATIVE_ALPHA_DEFAULT = 0.01
+# Медленные источники (замеры 25–26.12): crossref ~11 с, youtube ~9 с, packagist ~7 с,
+# grepapp до 5 с, internetarchive ~3 с. Staged-стратегия (как у RustXNG): запускаются
+# второй волной, только если быстрые источники дали меньше limit результатов.
+SLOW_ENGINES = ("crossref", "youtube", "packagist", "grepapp", "internetarchive")
+# Authority-приор: множитель доверия домену (официальная документация/первоисточники выше форумов).
+AUTHORITY_BOOST_RX = re.compile(
+    r"^(?:docs|developer|developers|learn|help|support)\.[a-z0-9.-]+$", re.I)
+AUTHORITY_TRUSTED_RX = re.compile(
+    r"(?:^|\.)(?:github\.com|gitlab\.com|arxiv\.org|wikipedia\.org|stackoverflow\.com|"
+    r"huggingface\.co|npmjs\.com|crates\.io|pypi\.org|packagist\.org|hub\.docker\.com|"
+    r"readthedocs\.io|gitbook\.io)$", re.I)
+AUTHORITY_FORUM_RX = re.compile(
+    r"^(?:forum|forums|forum\d+|.+\.(?:forum|forums))\.|(?:^|\.)(?:otvet\.mail\.ru|otvet\.yandex\.ru|"
+    r"znanija\.com|bolshoyvopros\.ru|sprashivai\.ru)$", re.I)
+AUTHORITY_BOOST = 0.10
+AUTHORITY_TRUSTED = 0.06
+AUTHORITY_FORUM = -0.10
 MAX_PER_HOST_DEFAULT = 3
 SPECIALIZED_ENGINES = ("github", "hf", "hn")
 NEAR_DUP_DICE = 0.90
@@ -2176,6 +2193,33 @@ def diversity_cap(results: list[dict], max_per_host: int = MAX_PER_HOST_DEFAULT)
     return kept + overflow
 
 
+def authority_multiplier(host: str) -> float:
+    """Множитель доверия домену: docs./developer./learn. и известные первоисточники выше, форумы ниже."""
+    h = (host or "").strip().lower()
+    if not h:
+        return 1.0
+    if AUTHORITY_BOOST_RX.match(h):
+        return 1.0 + AUTHORITY_BOOST
+    if AUTHORITY_FORUM_RX.search(h):
+        return 1.0 + AUTHORITY_FORUM
+    if AUTHORITY_TRUSTED_RX.search(h):
+        return 1.0 + AUTHORITY_TRUSTED
+    return 1.0
+
+
+def apply_authority(results: list[dict]) -> list[dict]:
+    """Authority-приор: score *= множитель домена, затем пересортировка (как merge_results)."""
+    for r in results:
+        m = authority_multiplier(host_of(r["url"]))
+        if m != 1.0:
+            r["score_pre_authority"] = r["score"]
+            r["authority_multiplier"] = round(m, 4)
+            r["score"] = round(r["score"] * m, 5)
+    results.sort(key=lambda r: (-r["score"], ENGINE_ORDER.get((r.get("engines") or [""])[0], 99),
+                                len(r.get("title") or "")))
+    return results
+
+
 def score_breakdown(r: dict) -> dict:
     """Разбивка score для --explain."""
     return {
@@ -2185,6 +2229,7 @@ def score_breakdown(r: dict) -> dict:
         "native": r.get("score_native", 0.0),
         "native_norm": r.get("native_norm", 0.0),
         "topic_mult": r.get("topic_multiplier", 1.0),
+        "authority_mult": r.get("authority_multiplier", 1.0),
         "freshness_mult": r.get("freshness_multiplier", 1.0),
         "final": r.get("score"),
     }
@@ -3136,6 +3181,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
            rerank_timeout: float = RERANK_TIMEOUT_DEFAULT,
            rerank_text_depth: int | None = None,
            own_rerank: bool = False, native_alpha: float | None = None,
+           staged: bool = True, authority: bool = True,
            max_per_host: int = MAX_PER_HOST_DEFAULT,
            cooldown: bool = True, explain: bool = False,
            tavily_extract: int = 0, fetch_text: int = 0, qwen: bool = False) -> dict:
@@ -3188,12 +3234,14 @@ def search(query: str, sources: str | None = None, limit: int = 15,
                        "cooldown": skipped[e], "skipped": True,
                        "error_class": ent.get("class") or ""}
 
-    if active:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(active)))
+    def run_engines(names: list[str], wait_timeout: float) -> None:
+        if not names:
+            return
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names)))
         try:
             futs = {pool.submit(_call_engine_fetch, ENGINE_FETCH[e], query, timeout, engine_limit,
-                                days, lang, intent.get("primary", ""), topic, own_rerank): e for e in active}
-            done, pending = concurrent.futures.wait(futs, timeout=timeout + 1.0)
+                                days, lang, intent.get("primary", ""), topic, own_rerank): e for e in names}
+            done, pending = concurrent.futures.wait(futs, timeout=wait_timeout)
             for f in done:
                 e = futs[f]
                 try:
@@ -3218,6 +3266,22 @@ def search(query: str, sources: str | None = None, limit: int = 15,
                 f.cancel()
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+
+    if active:
+        slow = [e for e in active if e in SLOW_ENGINES]
+        fast = [e for e in active if e not in SLOW_ENGINES]
+        if staged and fast and slow:
+            run_engines(fast, timeout + 1.0)
+            if len(fetched) >= limit:
+                for e in slow:
+                    info[e] = {"n": 0, "staged": True, "skipped": True,
+                               "error": "пропущен: staged (быстрые источники дали %d >= limit %d)" % (
+                                   len(fetched), limit)}
+            else:
+                remaining = max(1.0, (t0 + timeout + 1.0) - time.time())
+                run_engines(slow, remaining)
+        else:
+            run_engines(active, timeout + 1.0)
     if cooldown:
         save_source_state(state)
 
@@ -3243,6 +3307,8 @@ def search(query: str, sources: str | None = None, limit: int = 15,
     else:
         dropped_dsl = 0
     results, dropped = apply_topic(results, topic, query)
+    if authority:
+        results = apply_authority(results)
     if intent["primary"] == "news":
         results = freshness_boost(results)
     results = diversity_cap(results, max_per_host)
@@ -3384,7 +3450,8 @@ def print_table(report: dict) -> None:
             parts.append(f"{e}: {st['n']}")
     print(f"Источники: {', '.join(parts)} · {report['elapsed_sec']} с · "
           f"найдено {report['count']} (отсеяно темой: {report['filtered_out']})")
-    skipped = [f"{e} {st.get('cooldown')} с" for e, st in report["engines"].items() if st.get("skipped")]
+    skipped = [f"{e} {st.get('cooldown')} с" for e, st in report["engines"].items()
+               if st.get("skipped") and st.get("cooldown")]
     if skipped:
         print("Кулдаун (пропущены): " + ", ".join(skipped))
     rr = report.get("rerank")
@@ -3491,6 +3558,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--native-alpha", type=float, default=None, metavar="A",
                    help="DBSF-вес native_score источников (OpenAlex/GitHub/npm/…); по умолчанию "
                         "NATIVE_ALPHA_DEFAULT, 0 — чистый RRF")
+    p.add_argument("--no-staged", dest="staged", action="store_false", default=True,
+                   help="не откладывать медленные источники (crossref/youtube/packagist/grepapp/internetarchive) "
+                        "во вторую волну; по умолчанию staged: они запускаются, только если быстрых < limit")
+    p.add_argument("--no-authority", dest="authority", action="store_false", default=True,
+                   help="выключить authority-приор доменов (docs.*/github/arxiv выше, форумы ниже)")
     p.add_argument("--max-per-host", type=int, default=MAX_PER_HOST_DEFAULT,
                    help="не больше N результатов на сайт, лишние — вниз (по умолчанию 3; 0 — выключить)")
     p.add_argument("--no-cooldown", dest="cooldown", action="store_false", default=True,
@@ -3547,6 +3619,7 @@ def main(argv: list[str] | None = None) -> int:
                         rerank_text_depth=max(0, args.rerank_text_depth),
                         own_rerank=args.own_rerank,
                         native_alpha=(None if args.native_alpha is None else max(0.0, args.native_alpha)),
+                        staged=args.staged, authority=args.authority,
                         max_per_host=max(0, args.max_per_host),
                         cooldown=args.cooldown, explain=args.explain,
                         tavily_extract=max(0, args.tavily_extract),

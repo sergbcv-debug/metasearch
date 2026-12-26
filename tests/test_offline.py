@@ -102,6 +102,55 @@ class TestHelpers(unittest.TestCase):
                                places=3)
         self.assertEqual(b["native_scores"], {"github": 50000.0})
 
+    def test_authority_prior_docs_above_forum(self):
+        items = [
+            ms.make_item("searx", 1, "Форум: как настроить", "https://forum.example.com/t/1", "s"),
+            ms.make_item("searx", 2, "Документация: настройка", "https://docs.example.com/setup.html", "s"),
+            ms.make_item("searx", 3, "GitHub репозиторий", "https://github.com/org/repo", "s"),
+        ]
+        merged = ms.merge_results(items)
+        self.assertEqual(merged[0]["url"], "https://forum.example.com/t/1")
+        res = ms.apply_authority([dict(r) for r in merged])
+        self.assertEqual(res[0]["url"], "https://docs.example.com/setup.html")
+        self.assertEqual(res[0]["authority_multiplier"], 1.1)
+        self.assertEqual(ms.authority_multiplier("forum.example.com"), 0.9)
+        self.assertEqual(ms.authority_multiplier("otvet.mail.ru"), 0.9)
+        self.assertEqual(ms.authority_multiplier("example.org"), 1.0)
+        self.assertEqual(ms.authority_multiplier("github.com"), 1.06)
+        self.assertEqual(ms.authority_multiplier("docs.searxng.org"), 1.1)
+
+    def test_staged_skips_slow_sources_when_fast_enough(self):
+        orig_gh = ms.ENGINE_FETCH["github"]
+        orig_cr = ms.ENGINE_FETCH["crossref"]
+        calls = {"crossref": 0}
+
+        def fake_gh(q, t, l):
+            return [ms.make_item("github", i + 1, "test repo %d" % i,
+                                 "https://github.com/x/repo%d" % i, "test searxng engine") for i in range(5)]
+
+        def fake_cr(q, t, l):
+            calls["crossref"] += 1
+            return [ms.make_item("crossref", 1, "test paper", "https://doi.org/10.1/x", "test searxng paper")]
+
+        ms.ENGINE_FETCH["github"] = fake_gh
+        ms.ENGINE_FETCH["crossref"] = fake_cr
+        try:
+            rep = ms.search("test searxng engine", sources="github,crossref", topic="any",
+                            limit=5, timeout=1.0, cooldown=False)
+            self.assertEqual(calls["crossref"], 0)
+            self.assertTrue(rep["engines"]["crossref"].get("staged"))
+            self.assertTrue(rep["engines"]["crossref"].get("skipped"))
+            rep2 = ms.search("test searxng engine", sources="github,crossref", topic="any",
+                             limit=10, timeout=1.0, cooldown=False)
+            self.assertEqual(calls["crossref"], 1)
+            self.assertEqual(rep2["engines"]["crossref"]["n"], 1)
+            ms.search("test searxng engine", sources="github,crossref", topic="any",
+                      limit=5, timeout=1.0, cooldown=False, staged=False)
+            self.assertEqual(calls["crossref"], 2)
+        finally:
+            ms.ENGINE_FETCH["github"] = orig_gh
+            ms.ENGINE_FETCH["crossref"] = orig_cr
+
     def test_apply_topic_filters_irrelevant_web(self):
         items = [
             ms.make_item("bing", 1, "Как получить доступ к другому компьютеру", "https://support.google.com/chrome/answer/1", "Google удаленный рабочий стол"),
