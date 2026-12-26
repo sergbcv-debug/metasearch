@@ -1608,6 +1608,85 @@ class TestOwnAndYouTube(unittest.TestCase):
                 else:
                     os.environ[k] = old
 
+    def test_own_rerank_two_phase_and_fallback(self):
+        import json
+        import sqlite3
+        import tempfile
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                body = json.dumps({"ok": True, "scores": [0.1, 0.9], "model": "m"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        d = tempfile.mkdtemp()
+        db = os.path.join(d, "own.sqlite3")
+        con = sqlite3.connect(db)
+        con.executescript(
+            "CREATE TABLE pages (id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, requested_url TEXT, "
+            "host TEXT NOT NULL, title TEXT, text TEXT NOT NULL, lang TEXT, http_status INTEGER, "
+            "fetched_at INTEGER NOT NULL, depth INTEGER DEFAULT 0, source TEXT DEFAULT 'web', content_hash TEXT);"
+            "CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', "
+            "tokenize='unicode61 remove_diacritics 2');")
+        rows = [
+            (1, "https://a.example/alpha", "Alpha", "searxng searxng searxng searxng searxng engine"),
+            (2, "https://a.example/beta", "Beta", "searxng guide for beginners"),
+        ]
+        now = int(time.time())
+        for i, url, title, text in rows:
+            con.execute("INSERT INTO pages(id,url,host,title,text,fetched_at) VALUES (?,?,?,?,?,?)",
+                        (i, url, "a.example", title, text, now))
+            con.execute("INSERT INTO pages_fts(rowid,title,text) VALUES (?,?,?)", (i, title, text))
+        con.commit()
+        con.close()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        keys = ("METASEARCH_OWN_DB", "METASEARCH_OWN_RERANK", "METASEARCH_RERANK_URL")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ["METASEARCH_OWN_DB"] = db
+            os.environ.pop("METASEARCH_OWN_RERANK", None)
+            base = ms.fetch_own("searxng", 2.0, 5)
+            self.assertEqual(base[0]["url"], "https://a.example/alpha")
+            self.assertNotIn("rerank_score", base[0])
+            fake_url = "http://127.0.0.1:%d" % srv.server_address[1]
+            os.environ["METASEARCH_RERANK_URL"] = fake_url
+            rr = ms.fetch_own("searxng", 2.0, 5, own_rerank=True)
+            self.assertEqual([x["url"] for x in rr], ["https://a.example/beta", "https://a.example/alpha"])
+            self.assertIn("rerank_score", rr[0])
+            self.assertNotIn("rerank_text", rr[0])
+            os.environ["METASEARCH_RERANK_URL"] = "http://127.0.0.1:9"
+            fb = ms.fetch_own("searxng", 2.0, 5, own_rerank=True)
+            self.assertEqual([x["url"] for x in fb], ["https://a.example/alpha", "https://a.example/beta"])
+            self.assertNotIn("rerank_score", fb[0])
+            os.environ["METASEARCH_OWN_RERANK"] = "1"
+            os.environ["METASEARCH_RERANK_URL"] = fake_url
+            rr2 = ms.fetch_own("searxng", 2.0, 5)
+            self.assertEqual(rr2[0]["url"], "https://a.example/beta")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            srv.shutdown()
+            srv.server_close()
+            try:
+                os.remove(db)
+            except OSError:
+                pass
+
     def test_own_db_path_env_and_missing(self):
         import tempfile
         old = os.environ.get("METASEARCH_OWN_DB")

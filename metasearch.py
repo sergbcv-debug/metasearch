@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.10.3"
+VERSION = "0.10.4"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1674,8 +1674,13 @@ def _own_fts_query(query: str) -> str:
     return " AND ".join(groups)
 
 
-def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
-    """Свой индекс ownindex (SQLite FTS5): обойдённые страницы и YouTube-транскрипты."""
+def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False) -> list[dict]:
+    """Свой индекс ownindex (SQLite FTS5): обойдённые страницы и YouTube-транскрипты.
+
+    own_rerank=True (или env METASEARCH_OWN_RERANK=1): двухфазный поиск —
+    BM25-пул кандидатов, затем cross-encoder переставляет top-10 (POST /rerank);
+    при ошибке/таймауте остаётся BM25-порядок, лишние кандидаты отбрасываются.
+    """
     db = own_db_path()
     if not db:
         raise RuntimeError("ownindex не настроен (ownindex-db.txt или METASEARCH_OWN_DB)")
@@ -1684,10 +1689,15 @@ def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
     q = _own_fts_query(query)
     if not q:
         return []
+    use_rerank = bool(own_rerank) or (os.environ.get("METASEARCH_OWN_RERANK") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+    depth = 10
+    want = max(limit, depth) if use_rerank else limit
     con = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     sql = ("SELECT p.url, p.title, p.host, p.fetched_at, bm25(pages_fts, 10.0, 1.0) AS rank, "
-           "snippet(pages_fts, 1, '«', '»', '…', 24) AS snip "
+           "snippet(pages_fts, 1, '«', '»', '…', 24) AS snip, "
+           "snippet(pages_fts, 1, '', '', '…', 64) AS snip_long "
            "FROM pages_fts JOIN pages p ON p.id = pages_fts.rowid "
            "WHERE pages_fts MATCH :q ORDER BY rank LIMIT :lim")
     def _run_own(qq):
@@ -1696,8 +1706,10 @@ def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
         except sqlite3.OperationalError:
             return []
 
+    or_q = " OR ".join(g.strip("()") for g in q.split(" AND "))
     try:
-        native_and = list(_run_own(q))
+        # в режиме реранка фаза 1 широкая: OR-пул (AND-совпадения BM25 всё равно держит сверху)
+        native_and = list(_run_own(or_q if use_rerank else q))
         extra = []
         if re.search(r"[А-Яа-яёЁ]", query or ""):
             # русский запрос: строгий русский поиск + англ. ключи Qwen (кэш query_cache.json);
@@ -1717,7 +1729,7 @@ def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
                     merged.append((weight * (-float(r["rank"])) / mx, r))
             merged.sort(key=lambda x: x[0], reverse=True)
         if not merged:
-            fb = list(_run_own(" OR ".join(g.strip("()") for g in q.split(" AND "))))
+            fb = list(_run_own(or_q))
             mx = max((-float(r["rank"]) for r in fb), default=1.0) or 1.0
             merged = [((-float(r["rank"])) / mx, r) for r in fb]
     finally:
@@ -1737,10 +1749,18 @@ def fetch_own(query: str, timeout: float, limit: int) -> list[dict]:
             continue
         seen_urls.add(r["url"])
         sn = " ".join((r["snip"] or "").split())
-        out.append(make_item("own", len(out) + 1, r["title"] or r["url"], r["url"], sn, date))
-        if len(out) >= limit:
+        it = make_item("own", len(out) + 1, r["title"] or r["url"], r["url"], sn, date)
+        if use_rerank:
+            it["rerank_text"] = " ".join(((r["title"] or "") + " " + (r["snip_long"] or "")).split())
+        out.append(it)
+        if len(out) >= want:
             break
-    return out
+    if use_rerank and len(out) > 1:
+        rerank_results(query, out, depth=min(depth, len(out)),
+                       timeout=min(max(float(timeout), 0.5), 4.0), url=rerank_url())
+    for it in out:
+        it.pop("rerank_text", None)
+    return out[:limit]
 
 
 YT_DLP_DEFAULT = os.path.join(
@@ -1868,8 +1888,8 @@ ENGINE_FETCH = {
 
 
 def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0,
-                       lang: str = "", intent: str = "", topic: str = ""):
-    """Вызвать адаптер с days=/lang=/intent=/topic=, если он их принимает (3-арг fakes — без них)."""
+                       lang: str = "", intent: str = "", topic: str = "", own_rerank: bool = False):
+    """Вызвать адаптер с days=/lang=/intent=/topic=/own_rerank=, если он их принимает (3-арг fakes — без них)."""
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -1883,6 +1903,8 @@ def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0
         kwargs["intent"] = intent
     if "topic" in params and topic:
         kwargs["topic"] = topic
+    if "own_rerank" in params and own_rerank:
+        kwargs["own_rerank"] = True
     if kwargs:
         return fn(query, timeout, limit, **kwargs)
     return fn(query, timeout, limit)
@@ -2883,7 +2905,8 @@ def rerank_results(query: str, results: list[dict], depth: int = RERANK_DEPTH_DE
             text_depth = RERANK_TEXT_DEPTH_DEFAULT
     docs = []
     for i, r in enumerate(pool):
-        d = {"title": r.get("title") or "", "snippet": r.get("snippet") or ""}
+        d = {"title": r.get("title") or "",
+             "snippet": r.get("rerank_text") or r.get("snippet") or ""}
         if i < max(0, text_depth) and r.get("url"):
             d["url"] = r["url"]
         docs.append(d)
@@ -3030,6 +3053,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
            rerank: bool | None = None, rerank_depth: int = RERANK_DEPTH_DEFAULT,
            rerank_timeout: float = RERANK_TIMEOUT_DEFAULT,
            rerank_text_depth: int | None = None,
+           own_rerank: bool = False,
            max_per_host: int = MAX_PER_HOST_DEFAULT,
            cooldown: bool = True, explain: bool = False,
            tavily_extract: int = 0, fetch_text: int = 0, qwen: bool = False) -> dict:
@@ -3086,7 +3110,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(active)))
         try:
             futs = {pool.submit(_call_engine_fetch, ENGINE_FETCH[e], query, timeout, engine_limit,
-                                days, lang, intent.get("primary", ""), topic): e for e in active}
+                                days, lang, intent.get("primary", ""), topic, own_rerank): e for e in active}
             done, pending = concurrent.futures.wait(futs, timeout=timeout + 1.0)
             for f in done:
                 e = futs[f]
@@ -3379,6 +3403,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rerank-text-depth", type=int, default=RERANK_TEXT_DEPTH_DEFAULT,
                    help="для скольких верхних результатов сервер скачивает текст страниц (trafilatura); "
                         "по умолчанию 0 — только сниппеты (A/B: текст не улучшил выдачу и медленнее)")
+    p.add_argument("--own-rerank", action="store_true",
+                   help="двухфазный поиск ownindex: BM25-пул -> cross-encoder переставляет top-10 "
+                        "(env METASEARCH_OWN_RERANK=1; по умолчанию выключено)")
     p.add_argument("--max-per-host", type=int, default=MAX_PER_HOST_DEFAULT,
                    help="не больше N результатов на сайт, лишние — вниз (по умолчанию 3; 0 — выключить)")
     p.add_argument("--no-cooldown", dest="cooldown", action="store_false", default=True,
@@ -3433,6 +3460,7 @@ def main(argv: list[str] | None = None) -> int:
                         rerank_depth=max(2, args.rerank_depth),
                         rerank_timeout=max(0.2, args.rerank_timeout),
                         rerank_text_depth=max(0, args.rerank_text_depth),
+                        own_rerank=args.own_rerank,
                         max_per_host=max(0, args.max_per_host),
                         cooldown=args.cooldown, explain=args.explain,
                         tavily_extract=max(0, args.tavily_extract),
