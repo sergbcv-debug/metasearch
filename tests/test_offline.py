@@ -1888,6 +1888,82 @@ class TestOwnAndYouTube(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_own_hybrid_uses_chunks(self):
+        import json
+        import sqlite3
+        import struct
+        import tempfile
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                body = json.dumps({"ok": True, "vectors": [[1.0, 0.0]]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        d = tempfile.mkdtemp()
+        db = os.path.join(d, "own4.sqlite3")
+        con = sqlite3.connect(db)
+        con.executescript(
+            "CREATE TABLE pages (id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, requested_url TEXT, "
+            "host TEXT NOT NULL, title TEXT, text TEXT NOT NULL, lang TEXT, http_status INTEGER, "
+            "fetched_at INTEGER NOT NULL, depth INTEGER DEFAULT 0, source TEXT DEFAULT 'web', content_hash TEXT);"
+            "CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', "
+            "tokenize='unicode61 remove_diacritics 2');"
+            "CREATE TABLE pages_vec (page_id INTEGER PRIMARY KEY, model TEXT, dim INTEGER, vec BLOB, updated_at INTEGER);"
+            "CREATE TABLE chunk_vec (chunk_id INTEGER PRIMARY KEY, page_id INTEGER NOT NULL, seq INTEGER, vec BLOB, "
+            "model TEXT, dim INTEGER, updated_at INTEGER);")
+        now = int(time.time())
+        docs = [
+            (1, "https://a.example/alpha", "Alpha", "searxng searxng searxng engine", [1.0, 0.0]),
+            (2, "https://a.example/beta", "Beta", "searxng guide for beginners", [0.0, 1.0]),
+        ]
+        for i, url, title, text, docvec in docs:
+            con.execute("INSERT INTO pages(id,url,host,title,text,fetched_at) VALUES (?,?,?,?,?,?)",
+                        (i, url, "a.example", title, text, now))
+            con.execute("INSERT INTO pages_fts(rowid,title,text) VALUES (?,?,?)", (i, title, text))
+            con.execute("INSERT INTO pages_vec(page_id,model,dim,vec,updated_at) VALUES (?,?,?,?,?)",
+                        (i, "test", 2, struct.pack("2f", *docvec), now))
+        # чанки намеренно противоположны doc-векторам: alpha-чанк [0,1], beta-чанк [1,0]
+        con.execute("INSERT INTO chunk_vec(page_id,seq,vec,model,dim,updated_at) VALUES (?,?,?,?,?,?)",
+                    (1, 0, struct.pack("2f", 0.0, 1.0), "test", 2, now))
+        con.execute("INSERT INTO chunk_vec(page_id,seq,vec,model,dim,updated_at) VALUES (?,?,?,?,?,?)",
+                    (2, 0, struct.pack("2f", 1.0, 0.0), "test", 2, now))
+        con.commit()
+        con.close()
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        keys = ("METASEARCH_OWN_DB", "METASEARCH_EMBED_URL", "METASEARCH_OWN_HYBRID")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ["METASEARCH_OWN_DB"] = db
+            os.environ.pop("METASEARCH_OWN_HYBRID", None)
+            os.environ["METASEARCH_EMBED_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+            res = ms.fetch_own("searxng", 2.0, 5)
+            self.assertEqual(res[0]["url"], "https://a.example/beta")  # чанки, не doc-векторы
+            self.assertIn("searxng", res[0]["snippet"].lower())
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            srv.shutdown()
+            srv.server_close()
+            try:
+                os.remove(db)
+            except OSError:
+                pass
+
     def test_pubmed_and_s2_parse(self):
         orig = ms._json_get
 

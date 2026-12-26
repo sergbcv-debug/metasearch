@@ -36,7 +36,12 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.14.1"
+try:
+    import numpy as _np
+except Exception:  # noqa: BLE001
+    _np = None
+
+VERSION = "0.15.0"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1935,10 +1940,17 @@ def _own_cosine(a, b) -> float:
     return sum(x * y for x, y in zip(a, b)) / (na * nb)
 
 
+_OWN_BOILER_RX = re.compile(
+    r"(?i)(?:skip to content|back to top|toggle navigation|made with furo|created using sphinx|"
+    r"copyright\s*(?:©|\(c\))?[^.]{0,80}|©\s*[^.]{0,80}|powered by[^.]{0,60})")
+
+
 def _own_snippet(text: str, query: str, max_chars: int = 240) -> str:
-    text = " ".join((text or "").split())
-    if not text:
+    orig = " ".join((text or "").split())
+    if not orig:
         return ""
+    t2 = " ".join(_OWN_BOILER_RX.sub(" ", orig).split()).strip(" ·|—-,.;:")
+    text = t2 if len(t2) >= 12 else orig
     terms = [w.lower()[:4] for w in re.findall(r"[0-9A-Za-zА-Яа-яЁё]{3,}", query or "") if len(w) >= 3]
     best, best_hits = "", 0
     for s in re.split(r"(?<=[.!?…])\s+", text[:6000])[:40]:
@@ -1950,24 +1962,58 @@ def _own_snippet(text: str, query: str, max_chars: int = 240) -> str:
 
 
 def _own_hybrid_fuse(con, query: str, merged: list, and_n: int, timeout: float = 10.0, depth: int = 50):
-    """Слить BM25-список (norm, row) с семантикой (pages_vec, e5-small): адаптивная весовка
-    (alpha 0.95 при >=8 строгих AND-совпадений, иначе 0.30); при ошибке — исходный список."""
+    """Слить BM25-список (norm, row) с семантикой e5-small: адаптивная весовка
+    (alpha 0.95 при >=8 строгих AND-совпадений, иначе 0.30); при ошибке — None (остаётся BM25).
+
+    Семантика: max-косинус по чанкам chunk_vec (если есть; numpy-косинус, если numpy есть),
+    иначе doc-векторы pages_vec (чистый Python).
+    """
     url = read_key("embed-url.txt", ("METASEARCH_EMBED_URL", "OWNINDEX_EMBED_URL"))
     if not url:
         return None
     try:
-        vec_rows = con.execute("SELECT p.url, p.title, p.host, p.fetched_at, p.lang, p.text, v.vec "
-                               "FROM pages_vec v JOIN pages p ON p.id = v.page_id").fetchall()
-        if not vec_rows:
-            return None
-        qvec = _own_embed_query(query, url, timeout)
+        chunk_rows = []
+        try:
+            chunk_rows = con.execute(
+                "SELECT p.id, p.url, p.title, p.host, p.fetched_at, p.lang, c.vec "
+                "FROM chunk_vec c JOIN pages p ON p.id = c.page_id").fetchall()
+        except sqlite3.OperationalError:
+            chunk_rows = []
+        if chunk_rows:
+            qvec = _own_embed_query(query, url, timeout)
+            best = {}
+            if _np is not None:
+                mat = _np.frombuffer(b"".join(r["vec"] for r in chunk_rows), dtype=_np.float32)
+                mat = mat.reshape(len(chunk_rows), -1)
+                qv = _np.asarray(qvec, dtype=_np.float32)
+                denom = (_np.linalg.norm(mat, axis=1) + 1e-12) * (float(_np.linalg.norm(qv)) or 1.0)
+                coss = (mat @ qv) / denom
+                for r, cs in zip(chunk_rows, coss.tolist()):
+                    u = r["url"]
+                    if u not in best or cs > best[u][0]:
+                        best[u] = (cs, r)
+            else:
+                for r in chunk_rows:
+                    arr = array.array("f")
+                    arr.frombytes(r["vec"])
+                    cs = _own_cosine(qvec, arr)
+                    u = r["url"]
+                    if u not in best or cs > best[u][0]:
+                        best[u] = (cs, r)
+            sims = list(best.values())
+        else:
+            vec_rows = con.execute("SELECT p.url, p.title, p.host, p.fetched_at, p.lang, p.text, v.vec "
+                                   "FROM pages_vec v JOIN pages p ON p.id = v.page_id").fetchall()
+            if not vec_rows:
+                return None
+            qvec = _own_embed_query(query, url, timeout)
+            sims = []
+            for r in vec_rows:
+                arr = array.array("f")
+                arr.frombytes(r["vec"])
+                sims.append((_own_cosine(qvec, arr), r))
     except Exception:  # noqa: BLE001
         return None
-    sims = []
-    for r in vec_rows:
-        arr = array.array("f")
-        arr.frombytes(r["vec"])
-        sims.append((_own_cosine(qvec, arr), r))
     sims.sort(key=lambda x: x[0], reverse=True)
     top = sims[:depth]
     cmax = top[0][0] if top else 0.0
@@ -1987,10 +2033,14 @@ def _own_hybrid_fuse(con, query: str, merged: list, and_n: int, timeout: float =
         u = r["url"]
         scores[u] = scores.get(u, 0.0) + (1.0 - alpha) * ((cs - cmin) / rng)
         if u not in rows_by_url:
-            snip = _own_snippet(r["text"] or "", query)
+            txt = r["text"] if "text" in r.keys() else ""
+            if not txt:
+                tr = con.execute("SELECT text FROM pages WHERE id=?", (int(r["id"]),)).fetchone()
+                txt = (tr["text"] if tr else "") or ""
+            snip = _own_snippet(txt, query)
             rows_by_url[u] = {"url": u, "title": r["title"] or u, "host": r["host"],
                               "fetched_at": r["fetched_at"], "lang": r["lang"], "snip": snip,
-                              "snip_long": " ".join(((r["title"] or "") + " " + (r["text"] or "")[:600]).split())}
+                              "snip_long": " ".join(((r["title"] or "") + " " + txt[:600]).split())}
     out = [(sc, rows_by_url[u]) for u, sc in scores.items()]
     out.sort(key=lambda x: x[0], reverse=True)
     return out
