@@ -79,6 +79,29 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(sorted(top["cluster_names"]), ["bing_cluster", "tavily"])
         self.assertEqual(top["date"], "2026-12-20")
 
+    def test_native_score_dbsf_fusion(self):
+        items = [
+            ms.make_item("github", 1, "Repo A", "https://github.com/a/a", "d", native_score=10),
+            ms.make_item("github", 2, "Repo B", "https://github.com/b/b", "d", native_score=50000),
+            ms.make_item("npm", 1, "pkg", "https://www.npmjs.com/package/pkg", "d", native_score=0.9),
+        ]
+        self.assertEqual(items[0]["native_score"], 10.0)
+        self.assertNotIn("native_score", ms.make_item("github", 1, "x", "https://github.com/x/y"))
+        plain = ms.merge_results(items, native_alpha=0)
+        self.assertEqual(plain[0]["url"], "https://github.com/a/a")
+        self.assertEqual(plain[0]["score_native"], 0.0)
+        self.assertAlmostEqual(plain[0]["score"],
+                               round(plain[0]["score_rrf"] * plain[0]["consensus_mult"], 5), places=5)
+        fused = ms.merge_results(items, native_alpha=0.05)
+        b = next(r for r in fused if r["url"].endswith("/b/b"))
+        a = next(r for r in fused if r["url"].endswith("/a/a"))
+        self.assertEqual(fused[0]["url"], "https://github.com/b/b")
+        self.assertGreater(b["native_norm"], a["native_norm"])
+        self.assertGreater(b["score_native"], 0.0)
+        self.assertAlmostEqual(b["score"], b["score_rrf"] * b["consensus_mult"] + b["score_native"],
+                               places=3)
+        self.assertEqual(b["native_scores"], {"github": 50000.0})
+
     def test_apply_topic_filters_irrelevant_web(self):
         items = [
             ms.make_item("bing", 1, "Как получить доступ к другому компьютеру", "https://support.google.com/chrome/answer/1", "Google удаленный рабочий стол"),

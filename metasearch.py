@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.10.4"
+VERSION = "0.10.5"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -125,6 +125,9 @@ SOURCE_WEIGHTS = {
     "rutube": 0.95,
 }
 CONSENSUS_ALPHA = 0.50
+# DBSF-бонус по native_score (OpenAlex цитаты, npm score, GitHub звёзды, загрузки crates/HF/…):
+# score = RRF * consensus + alpha * DBSF-нормировка; 0 — чистый RRF.
+NATIVE_ALPHA_DEFAULT = 0.01
 MAX_PER_HOST_DEFAULT = 3
 SPECIALIZED_ENGINES = ("github", "hf", "hn")
 NEAR_DUP_DICE = 0.90
@@ -335,8 +338,8 @@ def iso_date(value: str) -> str:
 
 
 def make_item(engine: str, rank: int, title: str, url: str, snippet: str = "",
-              date: str = "") -> dict:
-    return {
+              date: str = "", native_score=None) -> dict:
+    item = {
         "engine": engine,
         "rank": rank,
         "title": re.sub(r"\s+", " ", strip_tags(title or ""))[:200],
@@ -344,6 +347,12 @@ def make_item(engine: str, rank: int, title: str, url: str, snippet: str = "",
         "snippet": re.sub(r"\s+", " ", strip_tags(snippet or ""))[:320],
         "date": iso_date(date),
     }
+    if native_score is not None:
+        try:
+            item["native_score"] = float(native_score)
+        except (TypeError, ValueError):
+            pass
+    return item
 
 
 # ---------------- engines ----------------
@@ -1121,7 +1130,8 @@ def fetch_github(query: str, timeout: float, limit: int, days: int = 0) -> list[
             if meta:
                 extra.append(meta)
             items.append(make_item("github", len(items) + 1, fn, it.get("html_url") or
-                                   ("https://github.com/" + fn), " | ".join(extra), pushed))
+                                   ("https://github.com/" + fn), " | ".join(extra), pushed,
+                                   native_score=stars))
         return items
 
     kws = english_query_keywords(query)
@@ -1197,8 +1207,9 @@ def fetch_hf(query: str, timeout: float, limit: int, intent: str = "") -> list[d
                 f"likes {m.get('likes')}" if m.get("likes") is not None else "",
                 tags,
             ] if x)
+            hf_native = m.get("downloads") if m.get("downloads") is not None else m.get("likes")
             out.append(make_item("hf", len(out) + 1, mid, "https://huggingface.co/" + mid,
-                                 sn, m.get("lastModified") or ""))
+                                 sn, m.get("lastModified") or "", native_score=hf_native))
         if out:
             break
     return out[:limit]
@@ -1234,7 +1245,7 @@ def fetch_hn(query: str, timeout: float, limit: int, days: int = 0) -> list[dict
             sn = "points %s · comments %s · %s" % (
                 h.get("points"), h.get("num_comments"), h.get("author") or "")
             items.append(make_item("hn", len(items) + 1, title, link, sn,
-                                   h.get("created_at") or ""))
+                                   h.get("created_at") or "", native_score=h.get("points")))
         return items
 
     kws = english_query_keywords(query)
@@ -1314,7 +1325,8 @@ def fetch_stackexchange(query: str, timeout: float, limit: int) -> list[dict]:
         sn = html.unescape(strip_tags(it.get("body") or ""))
         ts = it.get("creation_date")
         date = time.strftime("%Y-%m-%d", time.gmtime(int(ts))) if isinstance(ts, (int, float)) else ""
-        out.append(make_item("stackexchange", len(out) + 1, title, link, sn, date))
+        out.append(make_item("stackexchange", len(out) + 1, title, link, sn, date,
+                             native_score=it.get("score")))
         if len(out) >= limit:
             break
     return out
@@ -1352,7 +1364,8 @@ def fetch_openalex(query: str, timeout: float, limit: int) -> list[dict]:
                          for a in (w.get("authorships") or [])[:2]).strip(", ")
         sn = ("%s · %s · цитирований %s" % (auth, w.get("publication_year") or "",
                                             w.get("cited_by_count") or 0)).strip(" ·")
-        out.append(make_item("openalex", len(out) + 1, title, url, sn, w.get("publication_date") or ""))
+        out.append(make_item("openalex", len(out) + 1, title, url, sn, w.get("publication_date") or "",
+                             native_score=w.get("cited_by_count")))
         if len(out) >= limit:
             break
     return out
@@ -1430,7 +1443,8 @@ def fetch_europepmc(query: str, timeout: float, limit: int) -> list[dict]:
         link = ("https://doi.org/" + w["doi"]) if w.get("doi") else ("https://europepmc.org/article/%s/%s" % (src, ident))
         sn = w.get("abstractText") or (w.get("journalTitle") or "")
         date = w.get("firstPublicationDate") or w.get("pubYear") or ""
-        out.append(make_item("europepmc", len(out) + 1, title, link, sn, date))
+        out.append(make_item("europepmc", len(out) + 1, title, link, sn, date,
+                             native_score=w.get("citedByCount")))
         if len(out) >= limit:
             break
     return out
@@ -1577,7 +1591,10 @@ def fetch_npm(query: str, timeout: float, limit: int) -> list[dict]:
         link = ((p.get("links") or {}).get("npm") or ("https://www.npmjs.com/package/" + name))
         ver = p.get("version") or ""
         sn = ("v%s · " % ver if ver else "") + (p.get("description") or "")
-        out.append(make_item("npm", len(out) + 1, name, link, sn, p.get("date") or ""))
+        sc = it.get("score") or {}
+        np_score = sc.get("final") if isinstance(sc, dict) and sc.get("final") is not None else it.get("searchScore")
+        out.append(make_item("npm", len(out) + 1, name, link, sn, p.get("date") or "",
+                             native_score=np_score))
         if len(out) >= limit:
             break
     return out
@@ -1593,7 +1610,8 @@ def fetch_crates(query: str, timeout: float, limit: int) -> list[dict]:
         if not name:
             continue
         sn = ("v%s · %s · загрузок %s" % (c.get("max_version") or "", c.get("description") or "", c.get("downloads") or 0)).strip(" ·")
-        out.append(make_item("crates", len(out) + 1, name, "https://crates.io/crates/" + name, sn, c.get("updated_at") or ""))
+        out.append(make_item("crates", len(out) + 1, name, "https://crates.io/crates/" + name, sn,
+                             c.get("updated_at") or "", native_score=c.get("downloads")))
         if len(out) >= limit:
             break
     return out
@@ -1608,7 +1626,8 @@ def fetch_packagist(query: str, timeout: float, limit: int) -> list[dict]:
         if not name:
             continue
         sn = ((it.get("description") or "") + ((" · загрузок %s" % it["downloads"]) if it.get("downloads") else "")).strip(" ·")
-        out.append(make_item("packagist", len(out) + 1, name, "https://packagist.org/packages/" + name, sn, ""))
+        out.append(make_item("packagist", len(out) + 1, name, "https://packagist.org/packages/" + name, sn, "",
+                             native_score=it.get("downloads")))
         if len(out) >= limit:
             break
     return out
@@ -1624,7 +1643,9 @@ def fetch_dockerhub(query: str, timeout: float, limit: int) -> list[dict]:
         if not name:
             continue
         sn = "%s · ★ %s · pulls %s" % (it.get("short_description") or "", it.get("star_count") or 0, it.get("pull_count") or 0)
-        out.append(make_item("dockerhub", len(out) + 1, name, "https://hub.docker.com/r/" + name, sn, ""))
+        dh_native = it.get("pull_count") if it.get("pull_count") is not None else it.get("star_count")
+        out.append(make_item("dockerhub", len(out) + 1, name, "https://hub.docker.com/r/" + name, sn, "",
+                             native_score=dh_native))
         if len(out) >= limit:
             break
     return out
@@ -1988,23 +2009,71 @@ def _absorb(dst: dict, it: dict) -> None:
     old = dst["clusters"].get(cl)
     if old is None or it["rank"] < old:
         dst["clusters"][cl] = it["rank"]
+    ns = it.get("native_score")
+    if ns is not None and cl not in dst["native_scores"]:
+        dst["native_scores"][cl] = ns
 
 
 def _new_bucket(it: dict) -> dict:
     return {
         "url": it["url"], "title": it["title"], "snippet": it["snippet"],
         "date": it["date"], "engines": [], "ranks": {}, "clusters": {},
-        "merged_urls": [],
+        "native_scores": {}, "merged_urls": [],
     }
 
 
-def merge_results(items: list[dict], k: int = 60) -> list[dict]:
+def native_cluster_stats(items: list[dict]) -> dict:
+    """По каждому кластеру: (μ, σ) native_score; неотрицательные счётчики — через log1p
+    (иначе один выброс — 100k звёзд против 10 — обнуляет DBSF для остальных)."""
+    raw: dict[str, list[float]] = {}
+    for it in items:
+        x = it.get("native_score")
+        if x is None:
+            continue
+        try:
+            x = float(x)
+        except (TypeError, ValueError):
+            continue
+        cl = _cluster_of(it["engine"])
+        raw.setdefault(cl, []).append(x)
+    stats: dict[str, tuple | None] = {}
+    for cl, vals in raw.items():
+        if len(vals) < 2:
+            stats[cl] = None  # не с чем сравнивать — нейтрально (0.5)
+            continue
+        vv = [math.log1p(v) if v >= 0 else v for v in vals]
+        mu = sum(vv) / len(vv)
+        var = sum((v - mu) ** 2 for v in vv) / len(vv)
+        stats[cl] = (mu, math.sqrt(var))
+    return stats
+
+
+def _dbsf_norm(x: float, stat) -> float:
+    """DBSF-нормировка (как Distribution-Based Score Fusion у Qdrant): (x - (μ-3σ)) / 6σ, клип [0,1]."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    if not stat:
+        return 0.5
+    mu, sd = stat
+    if sd <= 0:
+        return 0.5
+    v = math.log1p(x) if x >= 0 else x
+    lo, hi = mu - 3.0 * sd, mu + 3.0 * sd
+    return max(0.0, min(1.0, (v - lo) / (hi - lo)))
+
+
+def merge_results(items: list[dict], k: int = 60, native_alpha: float | None = None) -> list[dict]:
     """Слияние по canonical URL + near-дубли, взвешенный RRF по кластерам источников.
 
     score_rrf = Σ вес_кластера / (k + лучший_ранг_кластера);
     consensus_mult = 1 + CONSENSUS_ALPHA * (n - 1) / n для n независимых кластеров;
-    score = score_rrf * consensus_mult.
+    DBSF-бонус (для источников с native_score): + native_alpha * среднее DBSF-нормировок;
+    score = score_rrf * consensus_mult + score_native.
+    native_alpha=None → NATIVE_ALPHA_DEFAULT, 0 → чистый RRF.
     """
+    alpha = NATIVE_ALPHA_DEFAULT if native_alpha is None else max(0.0, float(native_alpha))
     merged: dict[str, dict] = {}
     for it in sorted(items, key=lambda x: (ENGINE_ORDER.get(x["engine"], 99), x["rank"])):
         if is_junk_url(it.get("url")):
@@ -2041,6 +2110,8 @@ def merge_results(items: list[dict], k: int = 60) -> list[dict]:
             cl = _cluster_of(eng)
             if cl not in target["clusters"] or rk < target["clusters"][cl]:
                 target["clusters"][cl] = rk
+        for cl, sc in cur["native_scores"].items():
+            target["native_scores"].setdefault(cl, sc)
         if cur["url"] not in target["merged_urls"] and cur["url"] != target["url"]:
             target["merged_urls"].append(cur["url"])
         if len(cur["title"] or "") > len(target["title"] or ""):
@@ -2051,16 +2122,25 @@ def merge_results(items: list[dict], k: int = 60) -> list[dict]:
             target["date"] = cur["date"]
 
     results = out
+    stats = native_cluster_stats(items) if alpha else {}
     for r in results:
         r["engines"].sort(key=lambda e: ENGINE_ORDER.get(e, 99))
         r["source"] = "+".join(r["engines"])
         base_score = sum(_cluster_weight(cl) / (k + rk) for cl, rk in r["clusters"].items())
         n = len(r["clusters"])
         mult = 1.0 + CONSENSUS_ALPHA * (n - 1) / n if n > 1 else 1.0
+        native_norm = 0.0
+        if alpha and r.get("native_scores"):
+            vals = [_dbsf_norm(sc, stats.get(cl)) for cl, sc in r["native_scores"].items()]
+            if vals:
+                native_norm = sum(vals) / len(vals)
+        native_add = alpha * native_norm
         r["score_rrf"] = round(base_score, 5)
         r["consensus"] = n
         r["consensus_mult"] = round(mult, 4)
-        r["score"] = round(base_score * mult, 5)
+        r["native_norm"] = round(native_norm, 4)
+        r["score_native"] = round(native_add, 5)
+        r["score"] = round(base_score * mult + native_add, 5)
         r["cluster_names"] = sorted(r["clusters"])
         if not r.get("merged_urls"):
             r["merged_urls"] = []
@@ -2102,6 +2182,8 @@ def score_breakdown(r: dict) -> dict:
         "rrf": r.get("score_rrf"),
         "consensus": r.get("consensus"),
         "consensus_mult": r.get("consensus_mult"),
+        "native": r.get("score_native", 0.0),
+        "native_norm": r.get("native_norm", 0.0),
         "topic_mult": r.get("topic_multiplier", 1.0),
         "freshness_mult": r.get("freshness_multiplier", 1.0),
         "final": r.get("score"),
@@ -3053,7 +3135,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
            rerank: bool | None = None, rerank_depth: int = RERANK_DEPTH_DEFAULT,
            rerank_timeout: float = RERANK_TIMEOUT_DEFAULT,
            rerank_text_depth: int | None = None,
-           own_rerank: bool = False,
+           own_rerank: bool = False, native_alpha: float | None = None,
            max_per_host: int = MAX_PER_HOST_DEFAULT,
            cooldown: bool = True, explain: bool = False,
            tavily_extract: int = 0, fetch_text: int = 0, qwen: bool = False) -> dict:
@@ -3142,7 +3224,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
     cutoff = None
     if days and days > 0:
         cutoff = time.time() - days * 86400
-    results = merge_results(fetched)
+    results = merge_results(fetched, native_alpha=native_alpha)
     if cutoff is not None:
         kept = []
         for r in results:
@@ -3406,6 +3488,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--own-rerank", action="store_true",
                    help="двухфазный поиск ownindex: BM25-пул -> cross-encoder переставляет top-10 "
                         "(env METASEARCH_OWN_RERANK=1; по умолчанию выключено)")
+    p.add_argument("--native-alpha", type=float, default=None, metavar="A",
+                   help="DBSF-вес native_score источников (OpenAlex/GitHub/npm/…); по умолчанию "
+                        "NATIVE_ALPHA_DEFAULT, 0 — чистый RRF")
     p.add_argument("--max-per-host", type=int, default=MAX_PER_HOST_DEFAULT,
                    help="не больше N результатов на сайт, лишние — вниз (по умолчанию 3; 0 — выключить)")
     p.add_argument("--no-cooldown", dest="cooldown", action="store_false", default=True,
@@ -3461,6 +3546,7 @@ def main(argv: list[str] | None = None) -> int:
                         rerank_timeout=max(0.2, args.rerank_timeout),
                         rerank_text_depth=max(0, args.rerank_text_depth),
                         own_rerank=args.own_rerank,
+                        native_alpha=(None if args.native_alpha is None else max(0.0, args.native_alpha)),
                         max_per_host=max(0, args.max_per_host),
                         cooldown=args.cooldown, explain=args.explain,
                         tavily_extract=max(0, args.tavily_extract),

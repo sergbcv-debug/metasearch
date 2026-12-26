@@ -6,6 +6,7 @@
 - **Темы:** `ai` (по умолчанию: ИИ-инструменты, модели, сервисы), `hw` (локальные модели под слабое железо: 6 ГБ GPU/CPU), `sites` (сайты, SEO/GEO/AEO, 152-ФЗ), `agents` (агенты, OpenCode, скиллы, MCP), `search` (всё про поиск: поисковые системы и движки, выдача, ранжирование, реранк, эмбеддинги, RAG, краулеры), `any` (без фильтра).
 - **Для русских запросов** GitHub/HF/HN ищутся по вытащенным английским ключевым словам.
 - **Слияние:** canonical URL (без www, utm, якоря), RRF score `Σ 1/(60+rank)`, у дубля источники склеиваются (`tavily+github`).
+  Для источников с собственной числовой оценкой (`native_score`: звёзды GitHub, downloads HF, points HN, цитаты OpenAlex, score StackExchange, downloads crates/packagist, pulls Docker Hub, score npm) добавляется DBSF-бонус (нормировка μ±3σ в логарифме, `--native-alpha`, по умолчанию 0.01, 0 — чистый RRF).
 - **Реранк:** опционально top-20 результатов переранжируются cross-encoder'ом через HTTP (`POST /rerank`), при недоступности — порядок RRF.
 - **MCP-сервер** `metasearch_mcp.py` для OpenCode, Claude Desktop и других MCP-клиентов.
 
