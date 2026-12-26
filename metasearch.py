@@ -15,6 +15,7 @@ URL, дедупликация, RRF-ранжирование -> единый сп
 from __future__ import annotations
 
 import argparse
+import array
 import concurrent.futures
 import gzip
 import html
@@ -35,7 +36,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1766,12 +1767,95 @@ def _apply_spell_fix_text(query: str, fixes: dict) -> str:
     return out
 
 
-def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False) -> list[dict]:
+def _own_embed_query(query: str, url: str, timeout: float = 10.0) -> list[float]:
+    body = json.dumps({"texts": ["query: " + " ".join((query or "").split())]},
+                      ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url.rstrip("/") + "/embed", data=body,
+                                 headers={"Content-Type": "application/json"})
+    with NO_PROXY_OPENER.open(req, timeout=max(1.0, float(timeout))) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    vecs = data.get("vectors")
+    if not isinstance(vecs, list) or not vecs:
+        raise RuntimeError("плохой ответ сервиса эмбеддингов")
+    return vecs[0]
+
+
+def _own_cosine(a, b) -> float:
+    na = math.sqrt(sum(x * x for x in a)) or 1.0
+    nb = math.sqrt(sum(x * x for x in b)) or 1.0
+    return sum(x * y for x, y in zip(a, b)) / (na * nb)
+
+
+def _own_snippet(text: str, query: str, max_chars: int = 240) -> str:
+    text = " ".join((text or "").split())
+    if not text:
+        return ""
+    terms = [w.lower()[:4] for w in re.findall(r"[0-9A-Za-zА-Яа-яЁё]{3,}", query or "") if len(w) >= 3]
+    best, best_hits = "", 0
+    for s in re.split(r"(?<=[.!?…])\s+", text[:6000])[:40]:
+        low = s.lower()
+        hits = sum(1 for t in terms if t in low)
+        if hits > best_hits:
+            best, best_hits = s, hits
+    return (best or text[:max_chars])[:max_chars]
+
+
+def _own_hybrid_fuse(con, query: str, merged: list, and_n: int, timeout: float = 10.0, depth: int = 50):
+    """Слить BM25-список (norm, row) с семантикой (pages_vec, e5-small): адаптивная весовка
+    (alpha 0.95 при >=8 строгих AND-совпадений, иначе 0.30); при ошибке — исходный список."""
+    url = read_key("embed-url.txt", ("METASEARCH_EMBED_URL", "OWNINDEX_EMBED_URL"))
+    if not url:
+        return merged
+    try:
+        qvec = _own_embed_query(query, url, timeout)
+        vec_rows = con.execute("SELECT p.url, p.title, p.host, p.fetched_at, p.lang, p.text, v.vec "
+                               "FROM pages_vec v JOIN pages p ON p.id = v.page_id").fetchall()
+    except Exception:  # noqa: BLE001
+        return merged
+    if not vec_rows:
+        return merged
+    sims = []
+    for r in vec_rows:
+        arr = array.array("f")
+        arr.frombytes(r["vec"])
+        sims.append((_own_cosine(qvec, arr), r))
+    sims.sort(key=lambda x: x[0], reverse=True)
+    top = sims[:depth]
+    cmax = top[0][0] if top else 0.0
+    cmin = min((cs for cs, _ in top), default=0.0)
+    rng = (cmax - cmin) or 1.0
+    alpha = 0.95 if and_n >= 8 else 0.30
+    rows_by_url, scores = {}, {}
+    if merged:
+        mx = max((s for s, _ in merged), default=1.0) or 1.0
+        for s, r in merged:
+            u = r["url"]
+            if u in rows_by_url:
+                continue
+            rows_by_url[u] = r
+            scores[u] = alpha * (s / mx)
+    for cs, r in top:
+        u = r["url"]
+        scores[u] = scores.get(u, 0.0) + (1.0 - alpha) * ((cs - cmin) / rng)
+        if u not in rows_by_url:
+            snip = _own_snippet(r["text"] or "", query)
+            rows_by_url[u] = {"url": u, "title": r["title"] or u, "host": r["host"],
+                              "fetched_at": r["fetched_at"], "lang": r["lang"], "snip": snip,
+                              "snip_long": " ".join(((r["title"] or "") + " " + (r["text"] or "")[:600]).split())}
+    out = [(sc, rows_by_url[u]) for u, sc in scores.items()]
+    out.sort(key=lambda x: x[0], reverse=True)
+    return out
+
+
+def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False,
+              own_hybrid: bool = False) -> list[dict]:
     """Свой индекс ownindex (SQLite FTS5): обойдённые страницы и YouTube-транскрипты.
 
     own_rerank=True (или env METASEARCH_OWN_RERANK=1): двухфазный поиск —
     BM25-пул кандидатов, затем cross-encoder переставляет top-10 (POST /rerank);
     при ошибке/таймауте остаётся BM25-порядок, лишние кандидаты отбрасываются.
+    own_hybrid=True (или env METASEARCH_OWN_HYBRID=1): гибрид BM25 + векторный
+    косинус e5-small (сервис эмбеддингов :8790, pages_vec), адаптивные веса.
     """
     db = own_db_path()
     if not db:
@@ -1782,6 +1866,8 @@ def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False) 
     if not q:
         return []
     use_rerank = bool(own_rerank) or (os.environ.get("METASEARCH_OWN_RERANK") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+    use_hybrid = bool(own_hybrid) or (os.environ.get("METASEARCH_OWN_HYBRID") or "").strip().lower() in (
         "1", "true", "yes", "on")
     depth = 10
     want = max(limit, depth) if use_rerank else limit
@@ -1839,6 +1925,14 @@ def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False) 
             fb = list(_run_own(or_q))
             mx = max((-float(r["rank"]) for r in fb), default=1.0) or 1.0
             merged = [((-float(r["rank"])) / mx, r) for r in fb]
+            spell_fix = {}
+        if use_hybrid and query:
+            try:
+                and_n = len(_run_own(q))
+            except Exception:  # noqa: BLE001
+                and_n = 0
+            merged = _own_hybrid_fuse(con, query, merged, and_n,
+                                      timeout=min(max(float(timeout), 1.0), 10.0))
             spell_fix = {}
     finally:
         con.close()
@@ -1998,8 +2092,9 @@ ENGINE_FETCH = {
 
 
 def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0,
-                       lang: str = "", intent: str = "", topic: str = "", own_rerank: bool = False):
-    """Вызвать адаптер с days=/lang=/intent=/topic=/own_rerank=, если он их принимает (3-арг fakes — без них)."""
+                       lang: str = "", intent: str = "", topic: str = "", own_rerank: bool = False,
+                       own_hybrid: bool = False):
+    """Вызвать адаптер с days=/lang=/intent=/topic=/own_rerank=/own_hybrid=, если он их принимает (3-арг fakes — без них)."""
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -2015,6 +2110,8 @@ def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0
         kwargs["topic"] = topic
     if "own_rerank" in params and own_rerank:
         kwargs["own_rerank"] = True
+    if "own_hybrid" in params and own_hybrid:
+        kwargs["own_hybrid"] = True
     if kwargs:
         return fn(query, timeout, limit, **kwargs)
     return fn(query, timeout, limit)
@@ -3252,7 +3349,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
            rerank: bool | None = None, rerank_depth: int = RERANK_DEPTH_DEFAULT,
            rerank_timeout: float = RERANK_TIMEOUT_DEFAULT,
            rerank_text_depth: int | None = None,
-           own_rerank: bool = False, native_alpha: float | None = None,
+           own_rerank: bool = False, own_hybrid: bool = False, native_alpha: float | None = None,
            staged: bool = True, authority: bool = True,
            max_per_host: int = MAX_PER_HOST_DEFAULT,
            cooldown: bool = True, explain: bool = False,
@@ -3312,7 +3409,8 @@ def search(query: str, sources: str | None = None, limit: int = 15,
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names)))
         try:
             futs = {pool.submit(_call_engine_fetch, ENGINE_FETCH[e], query, timeout, engine_limit,
-                                days, lang, intent.get("primary", ""), topic, own_rerank): e for e in names}
+                                days, lang, intent.get("primary", ""), topic, own_rerank,
+                                own_hybrid): e for e in names}
             done, pending = concurrent.futures.wait(futs, timeout=wait_timeout)
             for f in done:
                 e = futs[f]
@@ -3627,6 +3725,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--own-rerank", action="store_true",
                    help="двухфазный поиск ownindex: BM25-пул -> cross-encoder переставляет top-10 "
                         "(env METASEARCH_OWN_RERANK=1; по умолчанию выключено)")
+    p.add_argument("--own-hybrid", action="store_true",
+                   help="гибрид ownindex: BM25 + векторный косинус e5-small (сервис эмбеддингов :8790, "
+                        "векторы pages_vec), адаптивные веса; env METASEARCH_OWN_HYBRID=1")
     p.add_argument("--native-alpha", type=float, default=None, metavar="A",
                    help="DBSF-вес native_score источников (OpenAlex/GitHub/npm/…); по умолчанию "
                         "NATIVE_ALPHA_DEFAULT, 0 — чистый RRF")
@@ -3689,7 +3790,7 @@ def main(argv: list[str] | None = None) -> int:
                         rerank_depth=max(2, args.rerank_depth),
                         rerank_timeout=max(0.2, args.rerank_timeout),
                         rerank_text_depth=max(0, args.rerank_text_depth),
-                        own_rerank=args.own_rerank,
+                        own_rerank=args.own_rerank, own_hybrid=args.own_hybrid,
                         native_alpha=(None if args.native_alpha is None else max(0.0, args.native_alpha)),
                         staged=args.staged, authority=args.authority,
                         max_per_host=max(0, args.max_per_host),

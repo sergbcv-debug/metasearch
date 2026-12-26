@@ -184,6 +184,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
   Дамерау-Левенштейну, второй проход помечается полем `spell_fix`.
   `--source own`, bang `!own`. `--own-rerank` (env `METASEARCH_OWN_RERANK=1`) — двухфазный поиск:
   BM25-пул кандидатов, затем cross-encoder сервиса реранка переставляет top-10; при ошибке/таймауте остаётся BM25-порядок.
+  `--own-hybrid` (env `METASEARCH_OWN_HYBRID=1`) — гибрид BM25 + векторный косинус (модель e5-small на сервисе
+  эмбеддингов, URL из `embed-url.txt`/`METASEARCH_EMBED_URL`; векторы в `pages_vec`), адаптивные веса; без сервиса — BM25.
 - `youtube` — `yt-dlp ytsearchN` (метаданные, скоринг свежесть/просмотры/лайки), через прокси `METASEARCH_YT_PROXY`
   (по умолчанию `http://127.0.0.1:7890`); без прокси — ошибка в `engines`, выдача не падает; `--source youtube`, `!yt`.
 - Краулер и наполнение индекса — `C:\Projects\tools\search\ownindex` (соседний проект, не в этом репозитории): `crawl`, `youtube`.

@@ -1799,6 +1799,88 @@ class TestOwnAndYouTube(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_own_hybrid_adaptive_and_fallback(self):
+        import json
+        import sqlite3
+        import struct
+        import tempfile
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                body = json.dumps({"ok": True, "vectors": [[1.0, 0.0]], "dim": 2}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        d = tempfile.mkdtemp()
+        db = os.path.join(d, "own3.sqlite3")
+        con = sqlite3.connect(db)
+        con.executescript(
+            "CREATE TABLE pages (id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, requested_url TEXT, "
+            "host TEXT NOT NULL, title TEXT, text TEXT NOT NULL, lang TEXT, http_status INTEGER, "
+            "fetched_at INTEGER NOT NULL, depth INTEGER DEFAULT 0, source TEXT DEFAULT 'web', content_hash TEXT);"
+            "CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', "
+            "tokenize='unicode61 remove_diacritics 2');"
+            "CREATE TABLE pages_vec (page_id INTEGER PRIMARY KEY, model TEXT, dim INTEGER, vec BLOB, updated_at INTEGER);")
+        now = int(time.time())
+        docs = [
+            (1, "https://a.example/alpha", "Alpha", "searxng searxng searxng engine", [0.0, 1.0]),
+            (2, "https://a.example/beta", "Beta", "searxng guide for beginners", [1.0, 0.0]),
+            (3, "https://a.example/gamma", "Gamma", "unrelated topic here", [0.0, 1.0]),
+        ]
+        for i, url, title, text, vec in docs:
+            con.execute("INSERT INTO pages(id,url,host,title,text,fetched_at) VALUES (?,?,?,?,?,?)",
+                        (i, url, "a.example", title, text, now))
+            con.execute("INSERT INTO pages_fts(rowid,title,text) VALUES (?,?,?)", (i, title, text))
+            con.execute("INSERT INTO pages_vec(page_id,model,dim,vec,updated_at) VALUES (?,?,?,?,?)",
+                        (i, "test", 2, struct.pack("2f", *vec), now))
+        con.commit()
+        con.close()
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        keys = ("METASEARCH_OWN_DB", "METASEARCH_EMBED_URL", "METASEARCH_OWN_HYBRID")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ["METASEARCH_OWN_DB"] = db
+            os.environ.pop("METASEARCH_OWN_HYBRID", None)
+            os.environ["METASEARCH_EMBED_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+            base = ms.fetch_own("searxng", 2.0, 5)
+            self.assertEqual(base[0]["url"], "https://a.example/alpha")
+            # and_n=2 < 8 → семантика ведёт (alpha 0.30): косинус-лучший beta выходит вперёд
+            hyb = ms.fetch_own("searxng", 2.0, 5, own_hybrid=True)
+            self.assertEqual(hyb[0]["url"], "https://a.example/beta")
+            self.assertTrue(all(not r["url"].endswith("/gamma") or r["snippet"] for r in hyb))
+            # сервис эмбеддингов недоступен → откат на BM25-порядок, без исключения
+            os.environ["METASEARCH_EMBED_URL"] = "http://127.0.0.1:9"
+            fb = ms.fetch_own("searxng", 2.0, 5, own_hybrid=True)
+            self.assertEqual(fb[0]["url"], "https://a.example/alpha")
+            # env METASEARCH_OWN_HYBRID=1 включает гибрид без аргумента
+            os.environ["METASEARCH_OWN_HYBRID"] = "1"
+            os.environ["METASEARCH_EMBED_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+            hyb2 = ms.fetch_own("searxng", 2.0, 5)
+            self.assertEqual(hyb2[0]["url"], "https://a.example/beta")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            srv.shutdown()
+            srv.server_close()
+            try:
+                os.remove(db)
+            except OSError:
+                pass
+
     def test_own_db_path_env_and_missing(self):
         import tempfile
         old = os.environ.get("METASEARCH_OWN_DB")
