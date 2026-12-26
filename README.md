@@ -180,6 +180,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 - `own` — поиск по своему индексу SQLite FTS5 (ownindex): путь из `METASEARCH_OWN_DB` или `~/.config/opencode/ownindex-db.txt`,
   по умолчанию `ownindex/data/ownindex.sqlite3` рядом с `metasearch.py`; входит в default-источники, если БД есть; вес 1.05;
   русский запрос к англ. корпусу при 0 результатов переводится через локальную Qwen (`translate_query_keywords`).
+  Опечатки: если строгий поиск пуст, слова вне словаря корпуса (`spell_vocab`) заменяются ближайшими по
+  Дамерау-Левенштейну, второй проход помечается полем `spell_fix`.
   `--source own`, bang `!own`. `--own-rerank` (env `METASEARCH_OWN_RERANK=1`) — двухфазный поиск:
   BM25-пул кандидатов, затем cross-encoder сервиса реранка переставляет top-10; при ошибке/таймауте остаётся BM25-порядок.
 - `youtube` — `yt-dlp ytsearchN` (метаданные, скоринг свежесть/просмотры/лайки), через прокси `METASEARCH_YT_PROXY`

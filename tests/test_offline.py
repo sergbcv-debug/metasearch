@@ -1759,6 +1759,46 @@ class TestOwnAndYouTube(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_own_spell_fix_typo(self):
+        import sqlite3
+        import tempfile
+        import time
+        d = tempfile.mkdtemp()
+        db = os.path.join(d, "own2.sqlite3")
+        con = sqlite3.connect(db)
+        con.executescript(
+            "CREATE TABLE pages (id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, requested_url TEXT, "
+            "host TEXT NOT NULL, title TEXT, text TEXT NOT NULL, lang TEXT, http_status INTEGER, "
+            "fetched_at INTEGER NOT NULL, depth INTEGER DEFAULT 0, source TEXT DEFAULT 'web', content_hash TEXT);"
+            "CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', "
+            "tokenize='unicode61 remove_diacritics 2');"
+            "CREATE TABLE spell_vocab (term TEXT PRIMARY KEY, df INTEGER, len INTEGER);")
+        now = int(time.time())
+        con.execute("INSERT INTO pages(id,url,host,title,text,fetched_at) VALUES (?,?,?,?,?,?)",
+                    (1, "https://docs.example.com/syntax", "docs.example.com", "Search syntax",
+                     "searxng supports special search syntax operators", now))
+        con.execute("INSERT INTO pages_fts(rowid,title,text) VALUES (?,?,?)",
+                    (1, "Search syntax", "searxng supports special search syntax operators"))
+        con.execute("INSERT INTO spell_vocab(term,df,len) VALUES ('searxng',5,7),('syntax',5,6)")
+        con.commit()
+        con.close()
+        old = os.environ.get("METASEARCH_OWN_DB")
+        try:
+            os.environ["METASEARCH_OWN_DB"] = db
+            res = ms.fetch_own("serxng syntax", 2.0, 5)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["spell_fix"], {"serxng": "searxng"})
+            self.assertIn("searxng", res[0]["snippet"].lower())
+        finally:
+            if old is None:
+                os.environ.pop("METASEARCH_OWN_DB", None)
+            else:
+                os.environ["METASEARCH_OWN_DB"] = old
+            try:
+                os.remove(db)
+            except OSError:
+                pass
+
     def test_own_db_path_env_and_missing(self):
         import tempfile
         old = os.environ.get("METASEARCH_OWN_DB")

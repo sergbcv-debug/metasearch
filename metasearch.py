@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1712,6 +1712,60 @@ def _own_fts_query(query: str) -> str:
     return " AND ".join(groups)
 
 
+def _own_lev(a: str, b: str) -> int:
+    """Дамерау-Левенштейн (OSA): перестановка соседних букв тоже стоит 1."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    prev2 = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1] and prev2 is not None:
+                v = min(v, prev2[j - 2] + 1)
+            cur[j] = v
+        prev2, prev = prev, cur
+    return prev[lb]
+
+
+def _own_spell_fix(con, query: str) -> dict:
+    """Опечатки в запросе к ownindex: слова вне словаря spell_vocab → ближайшее (Левенштейн, df выше)."""
+    try:
+        if not con.execute("SELECT 1 FROM spell_vocab LIMIT 1").fetchone():
+            return {}
+    except sqlite3.OperationalError:
+        return {}
+    fixes = {}
+    words = [w.lower() for w in re.findall(r"[0-9A-Za-zА-Яа-яЁё]{4,}", query or "")]
+    for w in dict.fromkeys(words):
+        try:
+            if con.execute("SELECT 1 FROM spell_vocab WHERE term=?", (w,)).fetchone():
+                continue
+            mx = 1 if len(w) < 8 else 2
+            cands = con.execute("SELECT term, df FROM spell_vocab WHERE len BETWEEN ? AND ?",
+                                (len(w) - mx, len(w) + mx)).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        best, best_d, best_df = None, mx + 1, -1
+        for c in cands:
+            d = _own_lev(w, c["term"])
+            if d < best_d or (d == best_d and c["df"] > best_df):
+                best, best_d, best_df = c["term"], d, c["df"]
+        if best and best_d <= mx:
+            fixes[w] = best
+    return fixes
+
+
+def _apply_spell_fix_text(query: str, fixes: dict) -> str:
+    out = query or ""
+    for w, fix in sorted(fixes.items(), key=lambda kv: -len(kv[0])):
+        out = re.sub(r"(?<![\w-])" + re.escape(w) + r"(?![\w-])", fix, out, flags=re.I)
+    return out
+
+
 def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False) -> list[dict]:
     """Свой индекс ownindex (SQLite FTS5): обойдённые страницы и YouTube-транскрипты.
 
@@ -1766,10 +1820,26 @@ def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False) 
                 for r in part:
                     merged.append((weight * (-float(r["rank"])) / mx, r))
             merged.sort(key=lambda x: x[0], reverse=True)
+        spell_fix = {}
+        if not merged:
+            # сначала второй проход по исправленным опечаткам (строгий запрос), и только потом OR
+            spell_fix = _own_spell_fix(con, query)
+            if spell_fix:
+                qf = _own_fts_query(_apply_spell_fix_text(query, spell_fix))
+                if qf:
+                    orf = " OR ".join(g.strip("()") for g in qf.split(" AND "))
+                    rows2 = list(_run_own(orf if use_rerank else qf))
+                    if not rows2 and not use_rerank:
+                        rows2 = list(_run_own(orf))
+                    mx = max((-float(r["rank"]) for r in rows2), default=1.0) or 1.0
+                    merged = [((-float(r["rank"])) / mx, r) for r in rows2]
+                    if not rows2:
+                        spell_fix = {}
         if not merged:
             fb = list(_run_own(or_q))
             mx = max((-float(r["rank"]) for r in fb), default=1.0) or 1.0
             merged = [((-float(r["rank"])) / mx, r) for r in fb]
+            spell_fix = {}
     finally:
         con.close()
     now = time.time()
@@ -1788,6 +1858,8 @@ def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False) 
         seen_urls.add(r["url"])
         sn = " ".join((r["snip"] or "").split())
         it = make_item("own", len(out) + 1, r["title"] or r["url"], r["url"], sn, date)
+        if spell_fix:
+            it["spell_fix"] = spell_fix
         if use_rerank:
             it["rerank_text"] = " ".join(((r["title"] or "") + " " + (r["snip_long"] or "")).split())
         out.append(it)
