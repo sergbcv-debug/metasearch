@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1533,8 +1533,9 @@ def fetch_githubcode(query: str, timeout: float, limit: int) -> list[dict]:
 
 def fetch_grepapp(query: str, timeout: float, limit: int) -> list[dict]:
     """grep.app API (JSON, без ключа): поиск по коду GitHub-репозиториев."""
+    # grep.app периодически подвисает (10+ с) — ограничиваем попытку 5 с, чтобы не тормозить выдачу
     d = _json_get("https://grep.app/api/search?" + urllib.parse.urlencode({"q": query}),
-                  max(float(timeout), 6.0))
+                  min(max(float(timeout), 3.0), 5.0))
     hits = ((d.get("hits") or {}).get("hits") or [])
     out = []
     for it in hits:

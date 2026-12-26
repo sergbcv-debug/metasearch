@@ -182,6 +182,16 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
   (по умолчанию `http://127.0.0.1:7890`); без прокси — ошибка в `engines`, выдача не падает; `--source youtube`, `!yt`.
 - Краулер и наполнение индекса — `C:\Projects\tools\search\ownindex` (соседний проект, не в этом репозитории): `crawl`, `youtube`.
 
+## Новые источники v0.10.0 (26.12.2026)
+
+Группы `--source` (не входят в default, подключаются явно; bangs в скобках):
+- `academic` — OpenAlex, Crossref, arXiv, Europe PMC, DOAJ (`!acad`);
+- `archive` — Internet Archive, Open Library (`!arch`);
+- `code` — GitHub Code Search (нужен `github-token.txt`/`GITHUB_TOKEN`), grep.app (`!code`);
+- `packages` — npm, crates.io, Packagist, Docker Hub (`!pkg`);
+- `rutube` — Rutube API (русское видео, из РФ) (`!rt`).
+Все они помечены `query_engine` (тематический фильтр их не отбрасывает). Crossref отвечает медленно (~11 с), grep.app нестабилен (таймаут попытки ограничен 5 с) — их ошибки не ломают выдачу. Без ключей работают OpenAlex, arXiv, Europe PMC, DOAJ, Crossref, Internet Archive, Open Library, npm, crates, Packagist, Docker Hub, Rutube. Для OpenAlex вежливый пул: `METASEARCH_CONTACT=email`.
+
 ## Тесты
 
 ```bash
