@@ -35,7 +35,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.10.2"
+VERSION = "0.10.3"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -2732,7 +2732,7 @@ def build_featured_answer(results: list[dict], query: str) -> dict | None:
     need = min(2, len(terms))
     cands = []
     for idx, r in enumerate(results[:5]):
-        for s in split_sentences(r.get("snippet") or ""):
+        for s in split_sentences(_clean_markdown(r.get("snippet") or "")):
             low = s.lower()
             hits = sum(1 for t in terms if t in low)
             if hits >= need:

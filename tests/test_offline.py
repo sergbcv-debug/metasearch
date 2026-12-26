@@ -463,6 +463,12 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(one["confidence"], "single")
         self.assertIsNone(ms.build_featured_answer([{"url": "https://a", "snippet": "ничего"}],
                                                    "searxng metasearch"))
+        md = ms.build_featured_answer(
+            [{"url": "https://a", "snippet": "## Рецепт борща\n\n**Борщ** приготовить просто: варят из свёклы и капусты."}],
+            "как приготовить борщ")
+        self.assertIsNotNone(md)
+        self.assertNotIn("#", md["text"])
+        self.assertNotIn("**", md["text"])
 
     def test_search_step2_question_dsl_featured(self):
         from datetime import date, timedelta
