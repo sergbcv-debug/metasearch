@@ -1631,7 +1631,9 @@ class TestOwnAndYouTube(unittest.TestCase):
 
     def test_new_groups_and_bangs(self):
         self.assertEqual(ms.parse_sources("academic"),
-                         ["openalex", "crossref", "arxiv", "europepmc", "doaj"])
+                         ["openalex", "crossref", "arxiv", "europepmc", "doaj", "pubmed", "semanticscholar"])
+        self.assertEqual(ms.parse_bang("!pm searxng query"), ("pubmed", "searxng query"))
+        self.assertEqual(ms.parse_bang("!s2 searxng query"), ("semanticscholar", "searxng query"))
         self.assertEqual(ms.parse_sources("code"), ["githubcode", "grepapp"])
         self.assertEqual(ms.parse_sources("packages"), ["npm", "crates", "packagist", "dockerhub"])
         self.assertEqual(ms.parse_bang("!acad rag"), ("academic", "rag"))
@@ -1851,19 +1853,24 @@ class TestOwnAndYouTube(unittest.TestCase):
         saved = {k: os.environ.get(k) for k in keys}
         try:
             os.environ["METASEARCH_OWN_DB"] = db
-            os.environ.pop("METASEARCH_OWN_HYBRID", None)
             os.environ["METASEARCH_EMBED_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+            # явно выключен → чистый BM25
+            os.environ["METASEARCH_OWN_HYBRID"] = "0"
             base = ms.fetch_own("searxng", 2.0, 5)
             self.assertEqual(base[0]["url"], "https://a.example/alpha")
-            # and_n=2 < 8 → семантика ведёт (alpha 0.30): косинус-лучший beta выходит вперёд
-            hyb = ms.fetch_own("searxng", 2.0, 5, own_hybrid=True)
+            # по умолчанию (env не задан, векторы в БД есть) гибрид включён:
+            # and_n=2 < 8 → семантика ведёт (alpha 0.30), косинус-лучший beta вперёд
+            os.environ.pop("METASEARCH_OWN_HYBRID", None)
+            hyb = ms.fetch_own("searxng", 2.0, 5)
             self.assertEqual(hyb[0]["url"], "https://a.example/beta")
             self.assertTrue(all(not r["url"].endswith("/gamma") or r["snippet"] for r in hyb))
+            self.assertEqual(ms.fetch_own("searxng", 2.0, 5, own_hybrid=False)[0]["url"],
+                             "https://a.example/alpha")
             # сервис эмбеддингов недоступен → откат на BM25-порядок, без исключения
             os.environ["METASEARCH_EMBED_URL"] = "http://127.0.0.1:9"
-            fb = ms.fetch_own("searxng", 2.0, 5, own_hybrid=True)
+            fb = ms.fetch_own("searxng", 2.0, 5)
             self.assertEqual(fb[0]["url"], "https://a.example/alpha")
-            # env METASEARCH_OWN_HYBRID=1 включает гибрид без аргумента
+            # env METASEARCH_OWN_HYBRID=1 при рабочем сервисе
             os.environ["METASEARCH_OWN_HYBRID"] = "1"
             os.environ["METASEARCH_EMBED_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
             hyb2 = ms.fetch_own("searxng", 2.0, 5)
@@ -1880,6 +1887,34 @@ class TestOwnAndYouTube(unittest.TestCase):
                 os.remove(db)
             except OSError:
                 pass
+
+    def test_pubmed_and_s2_parse(self):
+        orig = ms._json_get
+
+        def fake(url, timeout, headers=None, opener=None):
+            if "esearch" in url:
+                return {"esearchresult": {"idlist": ["123"]}}
+            if "esummary" in url:
+                return {"result": {"123": {"title": "Test paper", "pubdate": "2025 Mar",
+                                           "source": "J Test", "authors": [{"name": "Ivanov A"}]}}}
+            if "semanticscholar" in url:
+                return {"data": [{"title": "S2 paper", "url": "https://www.semanticscholar.org/paper/abc",
+                                  "year": 2024, "citationCount": 7, "venue": "NeurIPS",
+                                  "authors": [{"name": "Petrov B"}]}]}
+            raise AssertionError(url)
+
+        ms._json_get = fake
+        try:
+            pm = ms.fetch_pubmed("test", 2.0, 5)
+            self.assertEqual(len(pm), 1)
+            self.assertEqual(pm[0]["url"], "https://pubmed.ncbi.nlm.nih.gov/123/")
+            self.assertIn("J Test", pm[0]["snippet"])
+            s2 = ms.fetch_semanticscholar("test", 2.0, 5)
+            self.assertEqual(len(s2), 1)
+            self.assertEqual(s2[0]["native_score"], 7.0)
+            self.assertIn("цитирований 7", s2[0]["snippet"])
+        finally:
+            ms._json_get = orig
 
     def test_own_db_path_env_and_missing(self):
         import tempfile

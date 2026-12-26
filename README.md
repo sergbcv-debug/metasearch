@@ -184,8 +184,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
   Дамерау-Левенштейну, второй проход помечается полем `spell_fix`.
   `--source own`, bang `!own`. `--own-rerank` (env `METASEARCH_OWN_RERANK=1`) — двухфазный поиск:
   BM25-пул кандидатов, затем cross-encoder сервиса реранка переставляет top-10; при ошибке/таймауте остаётся BM25-порядок.
-  `--own-hybrid` (env `METASEARCH_OWN_HYBRID=1`) — гибрид BM25 + векторный косинус (модель e5-small на сервисе
-  эмбеддингов, URL из `embed-url.txt`/`METASEARCH_EMBED_URL`; векторы в `pages_vec`), адаптивные веса; без сервиса — BM25.
+  Гибрид BM25 + векторный косинус (модель e5-small на сервисе эмбеддингов, URL из `embed-url.txt`/`METASEARCH_EMBED_URL`;
+  векторы в `pages_vec`) с адаптивными весами включён по умолчанию, если векторы в БД есть; выключить — `--no-own-hybrid`
+  или `METASEARCH_OWN_HYBRID=0`; без сервиса — откат на BM25.
 - `youtube` — `yt-dlp ytsearchN` (метаданные, скоринг свежесть/просмотры/лайки), через прокси `METASEARCH_YT_PROXY`
   (по умолчанию `http://127.0.0.1:7890`); без прокси — ошибка в `engines`, выдача не падает; `--source youtube`, `!yt`.
 - Краулер и наполнение индекса — `C:\Projects\tools\search\ownindex` (соседний проект, не в этом репозитории): `crawl`, `youtube`.
@@ -193,7 +194,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 ## Новые источники v0.10.0 (26.12.2026)
 
 Группы `--source` (не входят в default, подключаются явно; bangs в скобках):
-- `academic` — OpenAlex, Crossref, arXiv, Europe PMC, DOAJ (`!acad`);
+- `academic` — OpenAlex, Crossref, arXiv, Europe PMC, DOAJ, PubMed (`!pm`), Semantic Scholar (`!s2`, нужен ключ) (`!acad`);
 - `archive` — Internet Archive, Open Library (`!arch`);
 - `code` — GitHub Code Search (нужен `github-token.txt`/`GITHUB_TOKEN`), grep.app (`!code`);
 - `packages` — npm, crates.io, Packagist, Docker Hub (`!pkg`);

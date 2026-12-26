@@ -36,7 +36,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -59,7 +59,8 @@ NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ENGINES = ("tavily", "ddg", "bing", "searx", "firecrawl", "mwmbl", "bingnews", "rustxng",
            "github", "hf", "hn", "wikipedia", "stackexchange", "own", "youtube",
            "openalex", "crossref", "arxiv", "europepmc", "doaj", "internetarchive", "openlibrary",
-           "githubcode", "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube")
+           "githubcode", "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube",
+           "pubmed", "semanticscholar")
 SOURCE_GROUPS = {
     "web": ("tavily", "ddg", "bing", "firecrawl", "mwmbl", "bingnews"),
     "searx": ("searx",),
@@ -71,7 +72,7 @@ SOURCE_GROUPS = {
     "stackexchange": ("stackexchange",),
     "own": ("own",),
     "youtube": ("youtube",),
-    "academic": ("openalex", "crossref", "arxiv", "europepmc", "doaj"),
+    "academic": ("openalex", "crossref", "arxiv", "europepmc", "doaj", "pubmed", "semanticscholar"),
     "archive": ("internetarchive", "openlibrary"),
     "code": ("githubcode", "grepapp"),
     "packages": ("npm", "crates", "packagist", "dockerhub"),
@@ -124,6 +125,8 @@ SOURCE_WEIGHTS = {
     "packagist": 0.90,
     "dockerhub": 0.90,
     "rutube": 0.95,
+    "pubmed": 0.95,
+    "semanticscholar": 0.95,
 }
 CONSENSUS_ALPHA = 0.50
 # DBSF-бонус по native_score (OpenAlex цитаты, npm score, GitHub звёзды, загрузки crates/HF/…):
@@ -1545,8 +1548,33 @@ def fetch_openlibrary(query: str, timeout: float, limit: int) -> list[dict]:
     return out
 
 
+_GH_REPO_STARS: dict[str, float | None] = {}
+
+
+def _gh_repo_stars(repos: list[str], tok: str, timeout: float) -> dict:
+    """Звёзды репозиториев GitHub (кэш в памяти; параллельно до 4; таймаут ≤3 с; ошибки → None)."""
+    todo = [r for r in dict.fromkeys(repos) if r and r not in _GH_REPO_STARS]
+    if todo:
+        hdr = {"Accept": "application/vnd.github+json", "User-Agent": "metasearch"}
+        if tok:
+            hdr["Authorization"] = "Bearer " + tok
+
+        def one(repo):
+            try:
+                req = urllib.request.Request("https://api.github.com/repos/" + repo, headers=hdr)
+                with NO_PROXY_OPENER.open(req, timeout=min(max(float(timeout), 1.0), 3.0)) as r:
+                    return json.loads(r.read().decode("utf-8", "replace")).get("stargazers_count")
+            except Exception:  # noqa: BLE001
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+            for repo, stars in zip(todo, ex.map(one, todo)):
+                _GH_REPO_STARS[repo] = stars
+    return {r: _GH_REPO_STARS.get(r) for r in repos}
+
+
 def fetch_githubcode(query: str, timeout: float, limit: int) -> list[dict]:
-    """GitHub Code Search API (нужен токен; 10 запросов/мин): поиск по коду."""
+    """GitHub Code Search API (нужен токен; 10 запросов/мин): поиск по коду + звёзды репозитория."""
     tok = read_key("github-token.txt", ("GITHUB_TOKEN", "GH_TOKEN"))
     if not tok:
         raise RuntimeError("GitHub code: нужен токен")
@@ -1557,16 +1585,25 @@ def fetch_githubcode(query: str, timeout: float, limit: int) -> list[dict]:
         d = _json_get(url, timeout, headers=hdr)
     except urllib.error.HTTPError as exc:
         raise RuntimeError("GitHub code HTTP %s" % exc.code) from None
-    out = []
+    raw = []
     for it in (d.get("items") or []):
         repo = ((it.get("repository") or {}).get("full_name") or "")
         path = it.get("path") or ""
         html_url = it.get("html_url") or ""
         if not html_url:
             continue
-        out.append(make_item("githubcode", len(out) + 1, "%s:%s" % (repo, path), html_url, "код · %s" % repo, ""))
-        if len(out) >= limit:
+        raw.append((repo, path, html_url))
+        if len(raw) >= limit:
             break
+    stars_map = _gh_repo_stars([x[0] for x in raw], tok, timeout)
+    out = []
+    for repo, path, html_url in raw:
+        stars = stars_map.get(repo)
+        meta = "код · %s" % repo
+        if isinstance(stars, (int, float)):
+            meta += " · ★ %d" % int(stars)
+        out.append(make_item("githubcode", len(out) + 1, "%s:%s" % (repo, path), html_url, meta, "",
+                             native_score=stars if isinstance(stars, (int, float)) else None))
     return out
 
 
@@ -1591,6 +1628,118 @@ def fetch_grepapp(query: str, timeout: float, limit: int) -> list[dict]:
             continue
         url = "https://github.com/%s/blob/HEAD/%s" % (repo, path)
         out.append(make_item("grepapp", len(out) + 1, "%s:%s" % (repo, path), url, strip_tags(str(content))[:240], ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _doh_resolve(host: str, timeout: float = 6.0) -> list[str]:
+    """A-записи через DoH dns.google (системный DNS роутера не резолвит eutils.ncbi.nlm.nih.gov)."""
+    try:
+        with NO_PROXY_OPENER.open("https://dns.google/resolve?name=%s&type=A" % urllib.parse.quote(host),
+                                  timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        return [a.get("data") for a in (d.get("Answer") or []) if a.get("type") == 1 and a.get("data")]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _get_json_doh_host(host: str, path: str, timeout: float):
+    """GET JSON с host через IP из DoH: SNI и проверка сертификата — по имени host."""
+    import http.client
+    import ssl
+    ips = _doh_resolve(host, timeout=min(max(float(timeout), 2.0), 6.0))
+    last = None
+    for ip in ips:
+        try:
+            ctx = ssl.create_default_context()
+            raw = socket.create_connection((ip, 443), timeout=timeout)
+            sock = ctx.wrap_socket(raw, server_hostname=host)
+            conn = http.client.HTTPSConnection(host, timeout=timeout)
+            conn.sock = sock
+            conn.request("GET", path, headers={"User-Agent": "metasearch", "Accept": "application/json"})
+            resp = conn.getresponse()
+            body = resp.read()
+            conn.close()
+            if resp.status != 200:
+                raise RuntimeError("HTTP %d" % resp.status)
+            return json.loads(body.decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    raise RuntimeError("DoH: %s" % (str(last)[:120] if last else "нет A-записей"))
+
+
+def fetch_pubmed(query: str, timeout: float, limit: int) -> list[dict]:
+    """PubMed E-utilities (JSON, без ключа): esearch (idlist) + esummary; сортировка по релевантности.
+
+    При отказе системного DNS (eutils.ncbi.nlm.nih.gov) — резолв через DoH dns.google + IP.
+    """
+    n = max(3, min(int(limit) * 2, 10))
+
+    def _pm(endpoint, params):
+        path = "/entrez/eutils/" + endpoint + "?" + urllib.parse.urlencode(params)
+        try:
+            return _json_get("https://eutils.ncbi.nlm.nih.gov" + path, timeout)
+        except Exception:  # noqa: BLE001
+            return _get_json_doh_host("eutils.ncbi.nlm.nih.gov", path, timeout)
+
+    se = _pm("esearch.fcgi", {"db": "pubmed", "term": query, "retmax": n,
+                              "retmode": "json", "sort": "relevance"})
+    ids = (se.get("esearchresult") or {}).get("idlist") or []
+    if not ids:
+        return []
+    su = _pm("esummary.fcgi", {"db": "pubmed", "id": ",".join(ids), "retmode": "json"})
+    res = su.get("result") or {}
+    out = []
+    for uid in ids:
+        it = res.get(uid) or {}
+        title = (it.get("title") or "").strip()
+        if not title:
+            continue
+        authors = ", ".join((a.get("name") or "") for a in (it.get("authors") or [])[:2]).strip(", ")
+        pubdate = (it.get("pubdate") or "").strip()
+        yr = pubdate[:4] if pubdate[:4].isdigit() else ""
+        sn = " · ".join(x for x in [it.get("fulljournalname") or it.get("source") or "",
+                                     pubdate, authors] if x)
+        out.append(make_item("pubmed", len(out) + 1, title,
+                             "https://pubmed.ncbi.nlm.nih.gov/%s/" % uid, sn,
+                             (yr + "-01-01") if yr else ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_semanticscholar(query: str, timeout: float, limit: int) -> list[dict]:
+    """Semantic Scholar Graph API (JSON; без ключа общий лимит — возможен 429): статьи, цитаты."""
+    n = max(3, min(int(limit) * 2, 10))
+    fields = "title,year,publicationDate,authors,venue,citationCount,externalIds,abstract,url"
+    url = "https://api.semanticscholar.org/graph/v1/paper/search?" + urllib.parse.urlencode(
+        {"query": query, "limit": n, "fields": fields})
+    key = read_key("semanticscholar-key.txt", ("S2_API_KEY", "SEMANTICSCHOLAR_API_KEY"))
+    hdr = {"x-api-key": key} if key else None
+    try:
+        d = _json_get(url, timeout, headers=hdr)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError("Semantic Scholar HTTP %s" % exc.code) from None
+    out = []
+    for it in (d.get("data") or []):
+        title = (it.get("title") or "").strip()
+        link = it.get("url") or ""
+        if not link:
+            ext = it.get("externalIds") or {}
+            if ext.get("DOI"):
+                link = "https://doi.org/" + ext["DOI"]
+            elif ext.get("ArXiv"):
+                link = "https://arxiv.org/abs/" + ext["ArXiv"]
+        if not title or not link:
+            continue
+        authors = ", ".join((a.get("name") or "") for a in (it.get("authors") or [])[:2]).strip(", ")
+        cites = it.get("citationCount")
+        sn = " · ".join(x for x in [it.get("venue") or "", str(it.get("year") or ""),
+                                    ("цитирований %s" % cites) if cites is not None else "", authors] if x)
+        date = it.get("publicationDate") or ((str(it["year"]) + "-01-01") if it.get("year") else "")
+        out.append(make_item("semanticscholar", len(out) + 1, title, link, sn, date,
+                             native_score=cites))
         if len(out) >= limit:
             break
     return out
@@ -1805,15 +1954,15 @@ def _own_hybrid_fuse(con, query: str, merged: list, and_n: int, timeout: float =
     (alpha 0.95 при >=8 строгих AND-совпадений, иначе 0.30); при ошибке — исходный список."""
     url = read_key("embed-url.txt", ("METASEARCH_EMBED_URL", "OWNINDEX_EMBED_URL"))
     if not url:
-        return merged
+        return None
     try:
-        qvec = _own_embed_query(query, url, timeout)
         vec_rows = con.execute("SELECT p.url, p.title, p.host, p.fetched_at, p.lang, p.text, v.vec "
                                "FROM pages_vec v JOIN pages p ON p.id = v.page_id").fetchall()
+        if not vec_rows:
+            return None
+        qvec = _own_embed_query(query, url, timeout)
     except Exception:  # noqa: BLE001
-        return merged
-    if not vec_rows:
-        return merged
+        return None
     sims = []
     for r in vec_rows:
         arr = array.array("f")
@@ -1848,14 +1997,15 @@ def _own_hybrid_fuse(con, query: str, merged: list, and_n: int, timeout: float =
 
 
 def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False,
-              own_hybrid: bool = False) -> list[dict]:
+              own_hybrid: bool | None = None) -> list[dict]:
     """Свой индекс ownindex (SQLite FTS5): обойдённые страницы и YouTube-транскрипты.
 
     own_rerank=True (или env METASEARCH_OWN_RERANK=1): двухфазный поиск —
     BM25-пул кандидатов, затем cross-encoder переставляет top-10 (POST /rerank);
     при ошибке/таймауте остаётся BM25-порядок, лишние кандидаты отбрасываются.
-    own_hybrid=True (или env METASEARCH_OWN_HYBRID=1): гибрид BM25 + векторный
-    косинус e5-small (сервис эмбеддингов :8790, pages_vec), адаптивные веса.
+    own_hybrid: гибрид BM25 + векторный косинус e5-small (сервис эмбеддингов :8790,
+    pages_vec), адаптивные веса. По умолчанию ВКЛЮЧЁН, если в БД есть pages_vec;
+    выключается own_hybrid=False или env METASEARCH_OWN_HYBRID=0.
     """
     db = own_db_path()
     if not db:
@@ -1867,8 +2017,13 @@ def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False,
         return []
     use_rerank = bool(own_rerank) or (os.environ.get("METASEARCH_OWN_RERANK") or "").strip().lower() in (
         "1", "true", "yes", "on")
-    use_hybrid = bool(own_hybrid) or (os.environ.get("METASEARCH_OWN_HYBRID") or "").strip().lower() in (
-        "1", "true", "yes", "on")
+    env_h = (os.environ.get("METASEARCH_OWN_HYBRID") or "").strip().lower()
+    if env_h:
+        use_hybrid = env_h in ("1", "true", "yes", "on")
+    elif own_hybrid is not None:
+        use_hybrid = bool(own_hybrid)
+    else:
+        use_hybrid = True  # по умолчанию включён (если векторов в БД нет — fuse вернёт None)
     depth = 10
     want = max(limit, depth) if use_rerank else limit
     con = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True, timeout=5)
@@ -1931,9 +2086,11 @@ def fetch_own(query: str, timeout: float, limit: int, own_rerank: bool = False,
                 and_n = len(_run_own(q))
             except Exception:  # noqa: BLE001
                 and_n = 0
-            merged = _own_hybrid_fuse(con, query, merged, and_n,
-                                      timeout=min(max(float(timeout), 1.0), 10.0))
-            spell_fix = {}
+            fused = _own_hybrid_fuse(con, query, merged, and_n,
+                                     timeout=min(max(float(timeout), 1.0), 10.0))
+            if fused is not None:
+                merged = fused
+                spell_fix = {}
     finally:
         con.close()
     now = time.time()
@@ -2088,12 +2245,14 @@ ENGINE_FETCH = {
     "packagist": fetch_packagist,
     "dockerhub": fetch_dockerhub,
     "rutube": fetch_rutube,
+    "pubmed": fetch_pubmed,
+    "semanticscholar": fetch_semanticscholar,
 }
 
 
 def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0,
                        lang: str = "", intent: str = "", topic: str = "", own_rerank: bool = False,
-                       own_hybrid: bool = False):
+                       own_hybrid: bool | None = None):
     """Вызвать адаптер с days=/lang=/intent=/topic=/own_rerank=/own_hybrid=, если он их принимает (3-арг fakes — без них)."""
     try:
         params = inspect.signature(fn).parameters
@@ -2110,8 +2269,8 @@ def _call_engine_fetch(fn, query: str, timeout: float, limit: int, days: int = 0
         kwargs["topic"] = topic
     if "own_rerank" in params and own_rerank:
         kwargs["own_rerank"] = True
-    if "own_hybrid" in params and own_hybrid:
-        kwargs["own_hybrid"] = True
+    if "own_hybrid" in params and own_hybrid is not None:
+        kwargs["own_hybrid"] = bool(own_hybrid)
     if kwargs:
         return fn(query, timeout, limit, **kwargs)
     return fn(query, timeout, limit)
@@ -2796,6 +2955,7 @@ BANGS = {
     "own": "own", "yt": "youtube", "youtube": "youtube",
     "acad": "academic", "academic": "academic", "arch": "archive", "archive": "archive",
     "code": "code", "pkg": "packages", "packages": "packages", "rt": "rutube", "rutube": "rutube",
+    "pm": "pubmed", "pubmed": "pubmed", "s2": "semanticscholar", "semanticscholar": "semanticscholar",
 }
 
 
@@ -3102,7 +3262,8 @@ def apply_topic(results: list[dict], topic: str, query: str = "") -> tuple[list[
         # предпочтительного домена тематическое совпадение всё равно нужно.
         query_engine = any(e in ("github", "hf", "hn", "own", "youtube", "openalex", "crossref", "arxiv",
                                  "europepmc", "doaj", "internetarchive", "openlibrary", "githubcode",
-                                 "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube")
+                                 "grepapp", "npm", "crates", "packagist", "dockerhub", "rutube",
+                                 "pubmed", "semanticscholar")
                            for e in r["engines"])
         if rx and not hit and not (pref_domain and query_engine):
             dropped += 1
@@ -3349,7 +3510,7 @@ def search(query: str, sources: str | None = None, limit: int = 15,
            rerank: bool | None = None, rerank_depth: int = RERANK_DEPTH_DEFAULT,
            rerank_timeout: float = RERANK_TIMEOUT_DEFAULT,
            rerank_text_depth: int | None = None,
-           own_rerank: bool = False, own_hybrid: bool = False, native_alpha: float | None = None,
+           own_rerank: bool = False, own_hybrid: bool | None = None, native_alpha: float | None = None,
            staged: bool = True, authority: bool = True,
            max_per_host: int = MAX_PER_HOST_DEFAULT,
            cooldown: bool = True, explain: bool = False,
@@ -3725,9 +3886,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--own-rerank", action="store_true",
                    help="двухфазный поиск ownindex: BM25-пул -> cross-encoder переставляет top-10 "
                         "(env METASEARCH_OWN_RERANK=1; по умолчанию выключено)")
-    p.add_argument("--own-hybrid", action="store_true",
-                   help="гибрид ownindex: BM25 + векторный косинус e5-small (сервис эмбеддингов :8790, "
-                        "векторы pages_vec), адаптивные веса; env METASEARCH_OWN_HYBRID=1")
+    p.add_argument("--own-hybrid", dest="own_hybrid", action="store_true", default=None,
+                   help="гибрид ownindex: BM25 + векторный косинус e5-small (сервис :8790, pages_vec); "
+                        "по умолчанию включён, если векторы есть")
+    p.add_argument("--no-own-hybrid", dest="own_hybrid", action="store_false",
+                   help="выключить гибрид ownindex (чистый BM25)")
     p.add_argument("--native-alpha", type=float, default=None, metavar="A",
                    help="DBSF-вес native_score источников (OpenAlex/GitHub/npm/…); по умолчанию "
                         "NATIVE_ALPHA_DEFAULT, 0 — чистый RRF")
